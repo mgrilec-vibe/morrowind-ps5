@@ -2537,6 +2537,54 @@ ps5_flush_gpu_data_group(const void *address, size_t bytes, enum ps5_flush_group
    PS5_CPU_PROFILE_ADD(flush_bytes, bytes);
    PS5_CPU_PROFILE_ADD(flush_calls, 1);
 }
+struct ps5_descriptor_flush_range {
+   uint8_t *data;
+   size_t first, end;
+   enum ps5_flush_group group;
+};
+
+static void
+ps5_descriptor_flush_finish(struct ps5_descriptor_flush_range *range)
+{
+   if (range->data && range->end > range->first) {
+      const uintptr_t begin = (uintptr_t)(range->data + range->first);
+      const uintptr_t end = (uintptr_t)(range->data + range->end);
+      const uintptr_t first_line = begin & ~(uintptr_t)63;
+      const uintptr_t end_line = (end + 63u) & ~(uintptr_t)63;
+      ps5_flush_gpu_data_group((const void *)first_line,
+                               end_line - first_line, range->group);
+   }
+   memset(range, 0, sizeof(*range));
+}
+
+static void
+ps5_descriptor_flush_record(struct ps5_descriptor_flush_range *range,
+                            uint8_t *data, size_t first, size_t end,
+                            enum ps5_flush_group group)
+{
+   if (end <= first)
+      return;
+   if (!range) {
+      const uintptr_t begin = (uintptr_t)(data + first);
+      const uintptr_t finish = (uintptr_t)(data + end);
+      const uintptr_t first_line = begin & ~(uintptr_t)63;
+      const uintptr_t end_line = (finish + 63u) & ~(uintptr_t)63;
+      ps5_flush_gpu_data_group((const void *)first_line,
+                               end_line - first_line, group);
+      return;
+   }
+   if (range->data && range->data != data)
+      ps5_descriptor_flush_finish(range);
+   if (!range->data) {
+      range->data = data;
+      range->first = first;
+      range->group = group;
+   } else {
+      range->first = MIN2(range->first, first);
+   }
+   range->end = MAX2(range->end, end);
+}
+
 
 static void
 ps5_flush_gpu_data(const void *address, size_t bytes)
@@ -3340,13 +3388,16 @@ static bool
 ps5_prepare_constant(struct ps5_context *context,
                      const struct ps5_shader *shader, unsigned slot,
                      uint32_t *user_data, unsigned user_data_count,
-                     const PsbcShaderMetadata *metadata_override)
+                     const PsbcShaderMetadata *metadata_override,
+                     struct ps5_descriptor_flush_range *descriptor_flush,
+                     struct ps5_descriptor_flush_range *uniform_flush)
 {
    const PsbcShaderMetadata *metadata;
    struct ps5_resource *storage;
    uintptr_t descriptor_address;
    unsigned index;
    unsigned ubo_count = 0;
+   size_t descriptor_first = SIZE_MAX, descriptor_end = 0;
    unsigned expected_ubo_count;
    unsigned expected_ubo_bindings;
    unsigned expected_texture_count;
@@ -3355,6 +3406,7 @@ ps5_prepare_constant(struct ps5_context *context,
    bool indirect_ubo;
    unsigned resource_bindings;
    const bool storage_fs = slot == 1 && ps5_shader_uses_storage(shader);
+   const bool private_narrow_flush = descriptor_flush != NULL;
 
    if (!shader || !shader->active || slot >= 2)
       return false;
@@ -3405,8 +3457,12 @@ ps5_prepare_constant(struct ps5_context *context,
        metadata->descriptor_binding_count > PSBC_MAX_DESCRIPTOR_BINDINGS)
       return false;
 
-   if (!storage_fs)
+   /* Private narrow mode zeroes every declared UBO entry in the loop below. */
+   if (!storage_fs && !private_narrow_flush) {
       memset(storage->data, 0, PS5_CONSTANT_DATA_OFFSET);
+      descriptor_first = 0;
+      descriptor_end = PS5_CONSTANT_DATA_OFFSET;
+   }
    for (index = 0; index < metadata->descriptor_binding_count; ++index) {
       const PsbcDescriptorBinding *binding =
          &metadata->descriptor_bindings[index];
@@ -3492,9 +3548,13 @@ ps5_prepare_constant(struct ps5_context *context,
          if (state_binding >= PS5_MAX_CONSTANT_BUFFERS)
             return false;
          state = &context->constants[state_slot][state_binding];
-         descriptor = (uint32_t *)(storage->data + binding->offset + array_index * 16u);
+         const size_t descriptor_offset =
+            binding->offset + array_index * 16u;
+         descriptor = (uint32_t *)(storage->data + descriptor_offset);
          ubo_count++;
          memset(descriptor, 0, 16);
+         descriptor_first = MIN2(descriptor_first, descriptor_offset);
+         descriptor_end = MAX2(descriptor_end, descriptor_offset + 16u);
          if (!state->valid) {
             if (storage_fs)
                return false;
@@ -3510,7 +3570,13 @@ ps5_prepare_constant(struct ps5_context *context,
                 state->size > storage->size - copied_offset)
                return false;
             data_address = (uintptr_t)storage->data + copied_offset;
-            ps5_flush_gpu_data_group((void *)data_address, state->size, PS5_FLUSH_UNIFORM);
+            if (uniform_flush)
+               ps5_descriptor_flush_record(uniform_flush, storage->data,
+                  copied_offset, copied_offset + state->size,
+                  PS5_FLUSH_UNIFORM);
+            else
+               ps5_flush_gpu_data_group((void *)data_address, state->size,
+                                        PS5_FLUSH_UNIFORM);
          } else {
             buffer = (struct ps5_resource *)state->buffer;
             if (!buffer || buffer->base.target != PIPE_BUFFER ||
@@ -3531,9 +3597,16 @@ ps5_prepare_constant(struct ps5_context *context,
       return false;
    user_data[metadata->descriptor_set0_user_data_dword] =
       (uint32_t)descriptor_address;
-   /* Uniform copies were flushed above; the tessellation and texture tables
-    * flush their own ranges. Only the descriptor header remains. */
-   ps5_flush_gpu_data_group(storage->data, PS5_CONSTANT_DATA_OFFSET, PS5_FLUSH_UNIFORM);
+   /* Non-private paths retain the complete header visibility boundary. */
+   if (descriptor_flush) {
+      if (descriptor_end > descriptor_first)
+         ps5_descriptor_flush_record(descriptor_flush, storage->data,
+                                     descriptor_first, descriptor_end,
+                                     PS5_FLUSH_DESCRIPTOR);
+   } else {
+      ps5_flush_gpu_data_group(storage->data, PS5_CONSTANT_DATA_OFFSET,
+                               PS5_FLUSH_UNIFORM);
+   }
    return true;
 }
 
@@ -3747,12 +3820,13 @@ ps5_prepare_texture(struct ps5_context *context,
                     const struct ps5_shader *shader, unsigned slot,
                     uint32_t *user_data, unsigned user_data_count,
                     const PsbcShaderMetadata *metadata_override,
-                    struct ps5_batch_flush_cache *flush_cache)
+                    struct ps5_batch_flush_cache *flush_cache,
+                    struct ps5_descriptor_flush_range *descriptor_flush)
 {
    const PsbcShaderMetadata *metadata;
    struct ps5_resource *table;
    uintptr_t table_address;
-   size_t flush_size = 0;
+   size_t flush_first = SIZE_MAX, flush_size = 0;
    unsigned texture_count = 0;
    unsigned expected_texture_count;
    unsigned expected_ubo_count;
@@ -3908,6 +3982,7 @@ ps5_prepare_texture(struct ps5_context *context,
          if (!ps5_texel_buffer_descriptor(view, metadata->address32_hi, descriptor))
             return false;
          ps5_flush_gpu_data_group((uint8_t *)texture->data + offset, size, PS5_FLUSH_TEXTURE);
+         flush_first = MIN2(flush_first, binding->offset);
          flush_size = MAX2(flush_size, binding->offset + binding->stride);
          continue;
       }
@@ -4223,6 +4298,7 @@ ps5_prepare_texture(struct ps5_context *context,
                 descriptor[3], descriptor[4], descriptor[5], descriptor[8],
                 descriptor[9], descriptor[10]);
       }
+      flush_first = MIN2(flush_first, binding->offset);
       flush_size = MAX2(flush_size, binding->offset + binding->stride);
       if (stencil_texture) {
           ps5_flush_gpu_data_group(texture->stencil_data,
@@ -4283,7 +4359,15 @@ ps5_prepare_texture(struct ps5_context *context,
    }
    user_data[metadata->descriptor_set0_user_data_dword] =
       (uint32_t)table_address;
-   ps5_flush_gpu_data_group(table->data, flush_size, PS5_FLUSH_DESCRIPTOR);
+   if (flush_size > flush_first) {
+      if (descriptor_flush)
+         ps5_descriptor_flush_record(descriptor_flush, table->data,
+                                     flush_first, flush_size,
+                                     PS5_FLUSH_DESCRIPTOR);
+      else
+         ps5_flush_gpu_data_group(table->data, flush_size,
+                                  PS5_FLUSH_DESCRIPTOR);
+   }
    return true;
 }
 
@@ -10159,14 +10243,23 @@ ps5_draw_vbo_locked_inner(struct pipe_context *base,
       context->last_draw_status = -15;
       return;
    }
+   struct ps5_descriptor_flush_range descriptor_flush[2] = {{0}};
+   struct ps5_descriptor_flush_range uniform_flush[2] = {{0}};
+   const bool merge_descriptor_flush = flush_cache &&
+      !tessellation_active && !context->gs && !streamout_active &&
+      !occlusion_query && !ps5_shader_uses_storage(context->vs) &&
+      !ps5_shader_uses_storage(context->fs);
    if (!tessellation_active && !ps5_prepare_constant(context, context->vs, 0, input_user_data,
-                             input_user_data_count, input_metadata)) {
+                             input_user_data_count, input_metadata,
+                             merge_descriptor_flush ? &descriptor_flush[0] : NULL,
+                             merge_descriptor_flush ? &uniform_flush[0] : NULL)) {
       printf("[ps5-gallium] resource-prepare reject=vertex-constants\n");
       context->last_draw_status = -15;
       return;
    }
    if (!tessellation_active && !ps5_prepare_texture(context, context->vs, 0, input_user_data,
-                            input_user_data_count, input_metadata, NULL)) {
+                            input_user_data_count, input_metadata, NULL,
+                            merge_descriptor_flush ? &descriptor_flush[0] : NULL)) {
       printf("[ps5-gallium] resource-prepare reject=vertex-textures\n");
       context->last_draw_status = -15;
       return;
@@ -10188,9 +10281,9 @@ ps5_draw_vbo_locked_inner(struct pipe_context *base,
    }
    if (tessellation_active &&
        (!ps5_prepare_texture(context, context->vs, 0, input_user_data,
-                             input_user_data_count, input_metadata, NULL) ||
+                             input_user_data_count, input_metadata, NULL, NULL) ||
         !ps5_prepare_texture(context, context->vs, 0, user_data,
-                             user_data_count, vertex_metadata, NULL))) {
+                             user_data_count, vertex_metadata, NULL, NULL))) {
       printf("[ps5-gallium] resource-prepare reject=tessellation-textures\n");
       context->last_draw_status = -15;
       return;
@@ -10215,13 +10308,16 @@ ps5_draw_vbo_locked_inner(struct pipe_context *base,
       return;
    }
    if (!ps5_prepare_constant(context, context->fs, 1, pixel_user_data,
-                             pixel_user_data_count, NULL)) {
+                             pixel_user_data_count, NULL,
+                             merge_descriptor_flush ? &descriptor_flush[1] : NULL,
+                             merge_descriptor_flush ? &uniform_flush[1] : NULL)) {
       printf("[ps5-gallium] resource-prepare reject=fragment-constants\n");
       context->last_draw_status = -15;
       return;
    }
    if (!ps5_prepare_texture(context, context->fs, 1, pixel_user_data,
-                            pixel_user_data_count, NULL, flush_cache)) {
+                            pixel_user_data_count, NULL, flush_cache,
+                            merge_descriptor_flush ? &descriptor_flush[1] : NULL)) {
       printf("[ps5-gallium] resource-prepare reject=fragment-textures\n");
       context->last_draw_status = -15;
       return;
@@ -10243,6 +10339,12 @@ ps5_draw_vbo_locked_inner(struct pipe_context *base,
       context->last_draw_status = -21;
       return;
    }
+   /* Publish compact private descriptor and copied-uniform ranges only after
+    * every ordinary-stage writer has completed. */
+   ps5_descriptor_flush_finish(&descriptor_flush[0]);
+   ps5_descriptor_flush_finish(&uniform_flush[0]);
+   ps5_descriptor_flush_finish(&descriptor_flush[1]);
+   ps5_descriptor_flush_finish(&uniform_flush[1]);
    if (!ps5_agc_gate2_run || !ps5_agc_gate2_set_packages ||
        (!PS5_ENABLE_MRT_CANDIDATE &&
         !PS5_ENABLE_DYNAMIC_COLOR_TARGET_CANDIDATE &&
@@ -11220,14 +11322,10 @@ ps5_batch_copy_descriptors(struct pipe_context *base,
       copy = (struct ps5_resource *)storage[stage];
       if (!copy || !copy->data || copy->size != source->size)
          return false;
-      /* The draw rewrites every descriptor it uses; only the inline uniform
-       * copies persist across draws, so copy the header, the bound uniform
-       * ranges and the tessellation tail instead of the whole table. */
-      if (stage == 0 || source->size <= PS5_TESSELLATION_BUFFER_OFFSET) {
-         memcpy(copy->data, source->data, source->size);
+      /* Eligible draws regenerate every referenced descriptor table; only
+       * copied inline uniform payloads persist across draws. */
+      if (stage == 0)
          continue;
-      }
-      memcpy(copy->data, source->data, PS5_CONSTANT_DATA_OFFSET);
       for (unsigned i = 0; i < 4; ++i) {
          const unsigned slot = storage_slots[stage - 1][i];
          if (slot >= PS5_CONSTANT_STAGE_COUNT)
@@ -11240,9 +11338,6 @@ ps5_batch_copy_descriptors(struct pipe_context *base,
                                    PS5_MAX_CONSTANT_BUFFER_SIZE);
          memcpy(copy->data + offset, source->data + offset, bytes);
       }
-      memcpy(copy->data + PS5_TESSELLATION_BUFFER_OFFSET,
-             source->data + PS5_TESSELLATION_BUFFER_OFFSET,
-             source->size - PS5_TESSELLATION_BUFFER_OFFSET);
    }
    return true;
 }

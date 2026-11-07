@@ -46,6 +46,23 @@ struct ps5_agc_register {
    uint16_t padding;
    uint32_t value;
 };
+/* Per-call row indices only: values stay live; rows are appended but never
+ * removed or reordered during this wrapper call. */
+
+struct ps5_agc_register_index_entry {
+   uint16_t offset;
+   uint16_t row;
+};
+
+struct ps5_agc_register_index {
+   struct ps5_agc_register_index_entry entries[PS5_AGC_CX_RECORD_CAPACITY];
+};
+
+_Static_assert(PS5_AGC_CX_RECORD_CAPACITY <= UINT16_MAX,
+               "register index row sentinel must remain out of range");
+_Static_assert((PS5_AGC_CX_RECORD_CAPACITY &
+                (PS5_AGC_CX_RECORD_CAPACITY - 1u)) == 0,
+               "register index size must be a power of two");
 
 struct ps5_agc_command_buffer {
    uint32_t *bottom;
@@ -61,8 +78,9 @@ struct ps5_agc_command_buffer {
 static int shader_sections(const uint8_t *, size_t, const uint8_t **,
                            size_t *, const uint8_t **, size_t *);
 static int validate_shader_header(const uint8_t *, size_t, size_t, uint8_t);
-static int ps5_agc_find_register(const struct ps5_agc_register *, uint32_t,
-                                 uint16_t);
+static int ps5_agc_find_register(
+   const struct ps5_agc_register *, uint32_t, uint16_t,
+   const struct ps5_agc_register_index *);
 
 _Static_assert(sizeof(struct ps5_agc_register) == 8,
                "unexpected AGC register record size");
@@ -121,30 +139,88 @@ ps5_agc_streamout_enabled(void)
    return ps5_agc_streamout_package && ps5_agc_streamout_mask;
 }
 
-static int
-ps5_agc_replace_or_append_register(struct ps5_agc_register *records,
-                                   uint32_t *count, uint16_t offset,
-                                   uint32_t value)
+static unsigned
+ps5_agc_register_index_slot(uint16_t offset)
 {
-   int index = ps5_agc_find_register(records, *count, offset);
+   return (unsigned)((((uint32_t)offset * UINT32_C(2654435761)) >> 24) &
+                     (PS5_AGC_CX_RECORD_CAPACITY - 1u));
+}
 
-   if (index >= 0) {
-      records[index].value = value;
+/* Keep the earliest matching row. Update this map after every append. */
+
+static void
+ps5_agc_register_index_add(struct ps5_agc_register_index *index,
+                           uint16_t offset, uint16_t row)
+{
+   unsigned slot = ps5_agc_register_index_slot(offset);
+
+   for (unsigned probe = 0; probe < PS5_AGC_CX_RECORD_CAPACITY; ++probe) {
+      struct ps5_agc_register_index_entry *entry = &index->entries[slot];
+
+      if (entry->row == UINT16_MAX) {
+         entry->offset = offset;
+         entry->row = row;
+         return;
+      }
+      if (entry->offset == offset)
+         return;
+      slot = (slot + 1u) & (PS5_AGC_CX_RECORD_CAPACITY - 1u);
+   }
+}
+
+static void
+ps5_agc_register_index_build(struct ps5_agc_register_index *index,
+                             const struct ps5_agc_register *records,
+                             uint32_t count)
+{
+   memset(index, 0xff, sizeof(*index));
+   for (uint32_t row = 0; row < count; ++row)
+      ps5_agc_register_index_add(index, records[row].offset, (uint16_t)row);
+}
+
+static int
+ps5_agc_replace_or_append_register(
+   struct ps5_agc_register *records, uint32_t *count, uint16_t offset,
+   uint32_t value, struct ps5_agc_register_index *index)
+{
+   int row = ps5_agc_find_register(records, *count, offset, index);
+
+   if (row >= 0) {
+      records[row].value = value;
       return 0;
    }
    if (*count >= PS5_AGC_CX_RECORD_CAPACITY)
       return -1;
-   records[(*count)++] = (struct ps5_agc_register){offset, 0, value};
+   records[*count] = (struct ps5_agc_register){offset, 0, value};
+   if (index)
+      ps5_agc_register_index_add(index, offset, (uint16_t)*count);
+   ++*count;
    return 0;
 }
 
 static int
 ps5_agc_find_register(const struct ps5_agc_register *records, uint32_t count,
-                      uint16_t offset)
+                      uint16_t offset,
+                      const struct ps5_agc_register_index *index)
 {
-   for (uint32_t i = 0; i < count; ++i) {
-      if (records[i].offset == offset)
-         return (int)i;
+   if (index) {
+      unsigned slot = ps5_agc_register_index_slot(offset);
+
+      for (unsigned probe = 0; probe < PS5_AGC_CX_RECORD_CAPACITY; ++probe) {
+         const struct ps5_agc_register_index_entry *entry =
+            &index->entries[slot];
+
+         if (entry->row == UINT16_MAX)
+            return -1;
+         if (entry->offset == offset)
+            return entry->row;
+         slot = (slot + 1u) & (PS5_AGC_CX_RECORD_CAPACITY - 1u);
+      }
+      return -1;
+   }
+   for (uint32_t row = 0; row < count; ++row) {
+      if (records[row].offset == offset)
+         return (int)row;
    }
    return -1;
 }
@@ -252,10 +328,16 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
       0x324, 0x325, 0x390, 0x398, 0x3a0, 0x3a8, 0x3b0, 0x3b8,
    };
    struct ps5_agc_register *records = (struct ps5_agc_register *)table;
+   struct ps5_agc_register_index index_storage;
+   struct ps5_agc_register_index *index_map = NULL;
    int source[16];
+   if (records && count <= PS5_AGC_CX_RECORD_CAPACITY) {
+      ps5_agc_register_index_build(&index_storage, records, count);
+      index_map = &index_storage;
+   }
    bool initial_graphics_table =
-      records && ps5_agc_find_register(records, count, 0x0318u) >= 0 &&
-      ps5_agc_find_register(records, count, 0x02d5u) >= 0;
+      records && ps5_agc_find_register(records, count, 0x0318u, index_map) >= 0 &&
+      ps5_agc_find_register(records, count, 0x02d5u, index_map) >= 0;
 
    for (unsigned target = 0; target < ps5_agc_mrt_count; ++target) {
       if (ps5_agc_mrt_pitches[target] &&
@@ -265,12 +347,18 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
 
    if (records) {
       uintptr_t address = (uintptr_t)ps5_agc_mrt_targets[0];
-      int color_base = ps5_agc_find_register(records, count, 0x0318u);
-      int color_base_ext = ps5_agc_find_register(records, count, 0x0390u);
-      int color_view = ps5_agc_find_register(records, count, 0x031bu);
-      int color_info = ps5_agc_find_register(records, count, 0x031cu);
-      int color_attrib = ps5_agc_find_register(records, count, 0x031du);
-      int color_attrib2 = ps5_agc_find_register(records, count, 0x03b0u);
+      int color_base =
+         ps5_agc_find_register(records, count, 0x0318u, index_map);
+      int color_base_ext =
+         ps5_agc_find_register(records, count, 0x0390u, index_map);
+      int color_view =
+         ps5_agc_find_register(records, count, 0x031bu, index_map);
+      int color_info =
+         ps5_agc_find_register(records, count, 0x031cu, index_map);
+      int color_attrib =
+         ps5_agc_find_register(records, count, 0x031du, index_map);
+      int color_attrib2 =
+         ps5_agc_find_register(records, count, 0x03b0u, index_map);
 
       if (address && color_base >= 0)
          records[color_base].value = (uint32_t)(address >> 8);
@@ -294,8 +382,10 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
          const uint16_t high_offsets[] = {0x0398u, 0x03a0u};
 
          for (unsigned i = 0; i < 2; ++i) {
-            int low = ps5_agc_find_register(records, count, low_offsets[i]);
-            int high = ps5_agc_find_register(records, count, high_offsets[i]);
+            int low =
+               ps5_agc_find_register(records, count, low_offsets[i], index_map);
+            int high =
+               ps5_agc_find_register(records, count, high_offsets[i], index_map);
 
             if (low >= 0)
                records[low].value = (uint32_t)(address >> 8);
@@ -313,7 +403,7 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
       if (ps5_agc_mrt_count > 1) {
          for (unsigned i = 0; i < 16; ++i) {
             source[i] = ps5_agc_find_register(records, count,
-                                              target0_offsets[i]);
+                                              target0_offsets[i], index_map);
             target_table &= source[i] >= 0;
          }
       }
@@ -343,23 +433,29 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
                                  (uint32_t)(address >> 40);
                else if (i == 14)
                   record.value = ps5_agc_mrt_attrib2[target];
-               records[count++] = record;
+               records[count] = record;
+               if (index_map)
+                  ps5_agc_register_index_add(index_map, record.offset,
+                                             (uint16_t)count);
+               ++count;
             }
          }
       }
 
-      int target_mask = ps5_agc_find_register(records, count, 0x08e);
-      int blend0 = ps5_agc_find_register(records, count, 0x01e0);
+      int target_mask =
+         ps5_agc_find_register(records, count, 0x08e, index_map);
+      int blend0 =
+         ps5_agc_find_register(records, count, 0x01e0, index_map);
       if (ps5_agc_dual_source_blend && target_mask >= 0 && blend0 >= 0 &&
           ps5_agc_replace_or_append_register(
-             records, &count, 0x01d8u, 0) != 0)
+             records, &count, 0x01d8u, 0, index_map) != 0)
          return NULL;
       /* GFX10 pairs MRT0/MRT1 as source 0/source 1 only while blend slot 1
        * is enabled.  This does not attach or write a second color target. */
       if (ps5_agc_dual_source_blend && ps5_agc_mrt_count == 1 &&
           blend0 >= 0 &&
           ps5_agc_replace_or_append_register(
-             records, &count, 0x01e1u, UINT32_C(1) << 30) != 0)
+             records, &count, 0x01e1u, UINT32_C(1) << 30, index_map) != 0)
          return NULL;
       if (ps5_agc_mrt_count > 1 && target_mask >= 0 && blend0 >= 0 &&
           count + ps5_agc_mrt_count - 1u <=
@@ -367,10 +463,14 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
          records[target_mask].value = ps5_agc_mrt_mask;
          records[blend0].value = ps5_agc_mrt_blend[0];
          for (unsigned target = 1; target < ps5_agc_mrt_count; ++target) {
-            records[count++] = (struct ps5_agc_register){
+            records[count] = (struct ps5_agc_register){
                (uint16_t)(0x01e0u + target), 0,
                ps5_agc_mrt_blend[target],
             };
+            if (index_map)
+               ps5_agc_register_index_add(
+                  index_map, records[count].offset, (uint16_t)count);
+            ++count;
          }
       }
    }
@@ -380,8 +480,10 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
     * Retain the existing RESOURCE_LEVEL and disabled-metadata policy. */
    if (records) {
       for (unsigned target = 0; target < ps5_agc_mrt_count; ++target) {
-         int attrib3 = ps5_agc_find_register(records, count, 0x03b8u + target);
-         int attrib = ps5_agc_find_register(records, count, 0x031du + 15u * target);
+         int attrib3 = ps5_agc_find_register(records, count,
+                                              0x03b8u + target, index_map);
+         int attrib = ps5_agc_find_register(records, count,
+                                             0x031du + 15u * target, index_map);
 
          if (ps5_agc_mrt_pitches[target] && attrib >= 0) {
             bool no_alpha = ps5_agc_mrt_color_info[target] == UINT32_C(0x8004) ||
@@ -409,17 +511,17 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
        ps5_agc_replace_or_append_register(
           records, &count, 0x0001u,
           ps5_agc_occlusion_precise ? UINT32_C(0xff000f06)
-                                    : UINT32_C(0xff000f02)) != 0)
+                                    : UINT32_C(0xff000f02), index_map) != 0)
       return NULL;
    if (ps5_agc_clip_control_valid && records &&
-       ps5_agc_find_register(records, count, 0x0205u) >= 0 &&
+       ps5_agc_find_register(records, count, 0x0205u, index_map) >= 0 &&
        ps5_agc_replace_or_append_register(
-          records, &count, 0x0204u, ps5_agc_clip_control) != 0)
+          records, &count, 0x0204u, ps5_agc_clip_control, index_map) != 0)
       return NULL;
    if (ps5_agc_vs_out_control_valid && records &&
-       ps5_agc_find_register(records, count, 0x0207u) >= 0 &&
+       ps5_agc_find_register(records, count, 0x0207u, index_map) >= 0 &&
        ps5_agc_replace_or_append_register(
-          records, &count, 0x0207u, ps5_agc_vs_out_control) != 0)
+          records, &count, 0x0207u, ps5_agc_vs_out_control, index_map) != 0)
       return NULL;
    if (initial_graphics_table) {
       bool msaa4 = ps5_agc_mrt_samples == 4 &&
@@ -428,8 +530,10 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
       bool smooth4 = ps5_agc_mrt_samples == 1 &&
                      ps5_agc_poly_line_smooth;
       bool raster4 = msaa4 || smooth4;
-      int sc_mode_cntl_1 = ps5_agc_find_register(records, count, 0x0293u);
-      int spi_baryc_cntl = ps5_agc_find_register(records, count, 0x01b8u);
+      int sc_mode_cntl_1 =
+         ps5_agc_find_register(records, count, 0x0293u, index_map);
+      int spi_baryc_cntl =
+         ps5_agc_find_register(records, count, 0x01b8u, index_map);
       uint32_t sc_mode_cntl_1_value =
          sc_mode_cntl_1 >= 0 ? records[sc_mode_cntl_1].value : 0;
       uint32_t spi_baryc_cntl_value =
@@ -445,50 +549,50 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
              sample_shading4 ? UINT32_C(0x00132222) :
              msaa4 ? UINT32_C(0x00132202) :
              smooth4 ? UINT32_C(0x02130000) :
-                       UINT32_C(0x00130000)) != 0 ||
+                       UINT32_C(0x00130000), index_map) != 0 ||
           ps5_agc_replace_or_append_register(
              records, &count, 0x0293u,
              (sc_mode_cntl_1_value & ~UINT32_C(0x00010000)) |
-                (sample_shading4 ? UINT32_C(0x00010000) : 0)) != 0 ||
+                (sample_shading4 ? UINT32_C(0x00010000) : 0), index_map) != 0 ||
           ps5_agc_replace_or_append_register(
              records, &count, 0x01b8u,
              (spi_baryc_cntl_value & ~UINT32_C(0x00030000)) |
-                (sample_shading4 ? UINT32_C(0x00020000) : 0)) != 0 ||
+                (sample_shading4 ? UINT32_C(0x00020000) : 0), index_map) != 0 ||
           /* GFX10 PA_SC_MODE_CNTL_0: preserve the canonical viewport-scissor
            * and alternate-RB baseline while toggling sample rasterization. */
           ps5_agc_replace_or_append_register(
              records, &count, 0x0292u,
              raster4 ? UINT32_C(0x00000023) :
-                       UINT32_C(0x00000022)) != 0 ||
+                       UINT32_C(0x00000022), index_map) != 0 ||
           /* Expand the single-sample line footprint for 4x over-rasterized
            * coverage while keeping color/depth storage single-sampled. */
           ps5_agc_replace_or_append_register(
              records, &count, 0x02f7u,
-             smooth4 ? UINT32_C(0x00000200) : 0) != 0 ||
+             smooth4 ? UINT32_C(0x00000200) : 0, index_map) != 0 ||
           ps5_agc_replace_or_append_register(
              records, &count, 0x02f5u,
-             raster4 ? UINT32_C(0x32103210) : 0) != 0 ||
+             raster4 ? UINT32_C(0x32103210) : 0, index_map) != 0 ||
           ps5_agc_replace_or_append_register(
              records, &count, 0x02f6u,
-             raster4 ? UINT32_C(0x32103210) : 0) != 0 ||
+             raster4 ? UINT32_C(0x32103210) : 0, index_map) != 0 ||
           ps5_agc_replace_or_append_register(
              records, &count, 0x02f8u,
-             raster4 ? UINT32_C(0x0020c002) : 0) != 0 ||
+             raster4 ? UINT32_C(0x0020c002) : 0, index_map) != 0 ||
           /* GFX10 DB_ALPHA_TO_MASK: RADV's dithered 4x thresholds. */
           ps5_agc_replace_or_append_register(
              records, &count, 0x02dcu,
              UINT32_C(0x00018700) |
-                (msaa4 && ps5_agc_alpha_to_coverage ? 1u : 0u)) != 0 ||
+                (msaa4 && ps5_agc_alpha_to_coverage ? 1u : 0u), index_map) != 0 ||
           ps5_agc_replace_or_append_register(
-             records, &count, 0x030eu, packed_mask) != 0 ||
+             records, &count, 0x030eu, packed_mask, index_map) != 0 ||
           ps5_agc_replace_or_append_register(
-             records, &count, 0x030fu, packed_mask) != 0)
+             records, &count, 0x030fu, packed_mask, index_map) != 0)
          return NULL;
       for (unsigned i = 0; i < 4; ++i) {
          /* Keep hardware sample indices aligned with u_default_get_sample_position. */
          if (ps5_agc_replace_or_append_register(
                 records, &count, sample_location_offsets[i],
-                raster4 ? UINT32_C(0x622ae6ae) : 0) != 0)
+                raster4 ? UINT32_C(0x622ae6ae) : 0, index_map) != 0)
             return NULL;
       }
       if (ps5_agc_border_color_table) {
@@ -496,15 +600,16 @@ ps5_agc_set_cx_mrt(void *command, const void *table, uint32_t count)
 
          if (ps5_agc_replace_or_append_register(
                 records, &count, 0x0020u,
-                (uint32_t)(address >> 8)) != 0 ||
+                (uint32_t)(address >> 8), index_map) != 0 ||
              ps5_agc_replace_or_append_register(
                 records, &count, 0x0021u,
-                (uint32_t)(address >> 40)) != 0)
+                (uint32_t)(address >> 40), index_map) != 0)
             return NULL;
       }
    }
    if (records) {
-      int depth_size = ps5_agc_find_register(records, count, 0x0007u);
+      int depth_size =
+         ps5_agc_find_register(records, count, 0x0007u, index_map);
 
       if (depth_size >= 0)
          records[depth_size].value = (ps5_agc_depth_width - 1u) |

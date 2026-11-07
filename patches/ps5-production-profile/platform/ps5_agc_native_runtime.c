@@ -15,6 +15,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include <sys/mman.h>
 
 #include <ps5/kernel.h>
@@ -816,6 +819,18 @@ typedef struct agc_api {
     int (*set_tf_ring)(uintptr_t, uint32_t);
     int (*get_tf_ring)(uintptr_t *, uint32_t *);
 } agc_api_t;
+static void *runtime_get_defaults(const agc_api_t *agc)
+{
+#if defined(AGC_RUNTIME_PACKAGES) && defined(PS5_NATIVE_TITLE_RUNTIME)
+    static void *defaults;
+    if (!defaults)
+        defaults = agc->get_defaults();
+    return defaults;
+#else
+    return agc->get_defaults();
+#endif
+}
+
 
 static uint32_t *set_linkage_uc_state(const agc_api_t *agc,
                                       agc_command_buffer_t *command,
@@ -921,9 +936,18 @@ struct runtime_work_block {
 };
 static struct runtime_work_block runtime_work_pool[RUNTIME_WORK_POOL_CAPACITY];
 static unsigned runtime_work_pool_count;
+static int64_t runtime_direct_limit(int64_t *direct_limit, int *queried)
+{
+    if (!*queried) {
+        *direct_limit = sceKernelGetDirectMemorySize();
+        *queried = 1;
+    }
+    return *direct_limit;
+}
 
-static int runtime_work_acquire(int64_t direct_limit, size_t bytes,
-                                uint8_t **memory, int64_t *direct,
+
+static int runtime_work_acquire(int64_t *direct_limit, int *direct_limit_queried,
+                                size_t bytes, uint8_t **memory, int64_t *direct,
                                 size_t *block_bytes)
 {
     for (unsigned i = runtime_work_pool_count; i-- > 0;) {
@@ -939,8 +963,9 @@ static int runtime_work_acquire(int64_t direct_limit, size_t bytes,
     size_t size = bytes > RUNTIME_WORK_BLOCK_BYTES ? bytes : RUNTIME_WORK_BLOCK_BYTES;
     int64_t start = -1;
     void *map = NULL;
-    int rc = sceKernelAllocateDirectMemory(0, direct_limit, size, 0x4000,
-                                           DIRECT_MEMORY_TYPE, &start);
+    int rc = sceKernelAllocateDirectMemory(0,
+        runtime_direct_limit(direct_limit, direct_limit_queried), size, 0x4000,
+        DIRECT_MEMORY_TYPE, &start);
     if (rc != 0)
         return rc;
     rc = sceKernelMapDirectMemory(&map, size, MAP_PROTECTION, 0, start, 0x4000);
@@ -2491,7 +2516,7 @@ static int build_frame_slot_command(const agc_api_t *agc, int video_handle,
     uint32_t vertex_user_data[GATE3_BIND_USER_SGPR_COUNT];
     uint32_t pixel_user_data[GATE3_TEXTURE_PS_USER_SGPR_COUNT];
 
-    if (append_target_state(cx, &cx_count, agc->get_defaults(), target) != 0 ||
+    if (append_target_state(cx, &cx_count, runtime_get_defaults(agc), target) != 0 ||
         append_shader_state(shared_memory, vertex, pixel, cx, &cx_count,
                             sh, &sh_count) != 0)
         return -1;
@@ -2683,6 +2708,22 @@ static int run_frame_slot_test(const agc_api_t *agc, const video_api_t *video,
 #define RUNTIME_LINK_UC_COUNT 3u
 #define RUNTIME_DRAW_STATE_BEGIN 0x4000u
 #define RUNTIME_DRAW_STATE_END 0x8000u
+static void runtime_zero_cached_draw_state(uint8_t *memory)
+{
+    uint8_t *state = memory + RUNTIME_DRAW_STATE_BEGIN;
+#if defined(__SSE2__)
+    const __m128i zero = _mm_setzero_si128();
+    __asm__ __volatile__("" ::: "memory");
+    for (size_t offset = 0;
+         offset < RUNTIME_DRAW_STATE_END - RUNTIME_DRAW_STATE_BEGIN;
+         offset += sizeof(zero))
+        _mm_stream_si128((__m128i *)(void *)(state + offset), zero);
+    _mm_mfence();
+    __asm__ __volatile__("" ::: "memory");
+#else
+    memset(state, 0, RUNTIME_DRAW_STATE_END - RUNTIME_DRAW_STATE_BEGIN);
+#endif
+}
 typedef struct runtime_shader_entry {
     const uint8_t *vs, *ps;
     unsigned vs_len, ps_len;
@@ -2737,12 +2778,15 @@ static runtime_shader_entry_t *runtime_shader_slot(const uint8_t *vs, unsigned v
     return NULL;
 }
 
-static uint8_t *runtime_shader_alloc(int64_t direct_limit, size_t bytes)
+static uint8_t *runtime_shader_alloc(int64_t *direct_limit, int *direct_limit_queried,
+                                     size_t bytes)
 {
     if (!runtime_shader_arena && !runtime_shader_arena_failed) {
         int64_t start = -1;
         void *map = NULL;
-        if (sceKernelAllocateDirectMemory(0, direct_limit, RUNTIME_SHADER_ARENA_BYTES, 0x10000,
+        if (sceKernelAllocateDirectMemory(0,
+                                          runtime_direct_limit(direct_limit, direct_limit_queried),
+                                          RUNTIME_SHADER_ARENA_BYTES, 0x10000,
                                           DIRECT_MEMORY_TYPE, &start) != 0 ||
             sceKernelMapDirectMemory(&map, RUNTIME_SHADER_ARENA_BYTES, MAP_PROTECTION, 0,
                                      start, 0x10000) != 0 || !map) {
@@ -2863,6 +2907,7 @@ int main(void)
     int result = 1;
     const char *failure_phase = "packages";
     int64_t direct_limit = -1;
+    int direct_limit_queried = 0;
     agc_register_t *cx;
     agc_register_t *sh;
     uint32_t cx_count = 0, sh_count = 0;
@@ -3027,8 +3072,6 @@ int main(void)
 #else
     init_rc = agc.init(8);
 #endif
-    if (init_rc == 0)
-        direct_limit = sceKernelGetDirectMemorySize();
     /* libkernel_web reports zero in the payload-loader context; the proven
      * allocation contract accepts (search_start, search_end) == (0, 0). */
     if (init_rc != 0)
@@ -3064,7 +3107,7 @@ int main(void)
             const size_t vs_cod = (vs_code_size + 0xfffu) & ~(size_t)0xfffu;
             const size_t ps_hdr = (ps_header_size + 0xfffu) & ~(size_t)0xfffu;
             const size_t total = vs_hdr + vs_cod + ps_hdr + ps_code_size;
-            uint8_t *base = runtime_shader_alloc(direct_limit, total);
+            uint8_t *base = runtime_shader_alloc(&direct_limit, &direct_limit_queried, total);
             if (base) {
                 memset(base, 0, total);
                 memcpy(base, vs_header, vs_header_size);
@@ -3090,8 +3133,8 @@ int main(void)
             work_bytes = WORK_BYTES;
     }
 #endif
-    work_alloc_rc = runtime_work_acquire(direct_limit, work_bytes, &memory,
-                                         &work_start, &work_block_bytes);
+    work_alloc_rc = runtime_work_acquire(&direct_limit, &direct_limit_queried, work_bytes,
+                                         &memory, &work_start, &work_block_bytes);
     work_map_rc = work_alloc_rc;
     if (work_alloc_rc != 0 || !memory)
         goto receipt;
@@ -3110,8 +3153,7 @@ int main(void)
     failure_phase = "shaders";
 #if defined(AGC_RUNTIME_PACKAGES) && defined(PS5_NATIVE_TITLE_RUNTIME)
     if (shader_cached)
-        memset(memory + RUNTIME_DRAW_STATE_BEGIN, 0,
-               RUNTIME_DRAW_STATE_END - RUNTIME_DRAW_STATE_BEGIN);
+        runtime_zero_cached_draw_state(memory);
     else
 #endif
     memset(memory, 0, work_bytes);
@@ -3430,8 +3472,8 @@ shaders_ready:
         framebuffer_pool_bytes = FRAMEBUFFER_BYTES;
 #else
     framebuffer_alloc_rc = sceKernelAllocateDirectMemory(
-        0, direct_limit, FRAMEBUFFER_POOL_BYTES, FRAMEBUFFER_ALIGNMENT,
-        DIRECT_MEMORY_TYPE, &framebuffer_start);
+        0, runtime_direct_limit(&direct_limit, &direct_limit_queried), FRAMEBUFFER_POOL_BYTES,
+        FRAMEBUFFER_ALIGNMENT, DIRECT_MEMORY_TYPE, &framebuffer_start);
     if (framebuffer_alloc_rc == 0)
         framebuffer_map_rc = sceKernelMapDirectMemory(
             (void **)&framebuffer, FRAMEBUFFER_POOL_BYTES, MAP_PROTECTION, 0,
@@ -3503,8 +3545,8 @@ shaders_ready:
 
 #ifdef AGC_OFFSCREEN_COLOR_VARIANT
     offscreen_alloc_rc = sceKernelAllocateDirectMemory(
-        0, direct_limit, OFFSCREEN_BYTES, FRAMEBUFFER_ALIGNMENT,
-        DIRECT_MEMORY_TYPE, &offscreen_start);
+        0, runtime_direct_limit(&direct_limit, &direct_limit_queried), OFFSCREEN_BYTES,
+        FRAMEBUFFER_ALIGNMENT, DIRECT_MEMORY_TYPE, &offscreen_start);
     if (offscreen_alloc_rc == 0)
         offscreen_map_rc = sceKernelMapDirectMemory(
             (void **)&offscreen, OFFSCREEN_BYTES, MAP_PROTECTION, 0,
@@ -3537,8 +3579,8 @@ shaders_ready:
 
 #ifdef AGC_DEPTH_TEST_VARIANT
     depth_alloc_rc = sceKernelAllocateDirectMemory(
-        0, direct_limit, DEPTH_BYTES, DEPTH_ALIGNMENT,
-        DIRECT_MEMORY_TYPE, &depth_start);
+        0, runtime_direct_limit(&direct_limit, &direct_limit_queried), DEPTH_BYTES,
+        DEPTH_ALIGNMENT, DIRECT_MEMORY_TYPE, &depth_start);
     if (depth_alloc_rc == 0)
         depth_map_rc = sceKernelMapDirectMemory(
             (void **)&depth, DEPTH_BYTES, MAP_PROTECTION, 0,
@@ -3558,7 +3600,7 @@ shaders_ready:
     cx = (agc_register_t *)(memory + 0x7000);
     sh = (agc_register_t *)(memory + 0x7800);
     words = (uint32_t *)(memory + 0x8000);
-    if (append_target_state(cx, &cx_count, agc.get_defaults(),
+    if (append_target_state(cx, &cx_count, runtime_get_defaults(&agc),
 #ifdef AGC_OFFSCREEN_COLOR_VARIANT
                             offscreen) != 0 ||
 #else
@@ -3588,7 +3630,7 @@ shaders_ready:
 #ifdef AGC_RENDER_TO_TEXTURE_VARIANT
     scanout_cx = (agc_register_t *)(memory + 0x4800);
     if (append_target_state(scanout_cx, &scanout_cx_count,
-                            agc.get_defaults(), framebuffer) != 0)
+                            runtime_get_defaults(&agc), framebuffer) != 0)
         goto receipt;
 #endif
 #ifdef AGC_DEPTH_TEST_VARIANT
@@ -4487,12 +4529,12 @@ receipt:
            failure_phase, (uint32_t)init_rc, (uint32_t)vertex_rc, (uint32_t)hull_rc,
            (uint32_t)pixel_rc, (uint32_t)link_rc, (uint32_t)video_handle,
            video_open_attempts, buffers_registered, result);
-    printf(LOG_PREFIX " dmem_limit=%016" PRIx64
+    printf(LOG_PREFIX " dmem_limit=%016" PRIx64 " queried=%d"
            " work=%08" PRIx32 "/%08" PRIx32 "/%016" PRIx64
            " framebuffer=%08" PRIx32 "/%08" PRIx32
            "/%016" PRIx64 " mapped=%p/%p\n",
-           (uint64_t)direct_limit, (uint32_t)work_alloc_rc,
-           (uint32_t)work_map_rc, (uint64_t)work_start,
+           (uint64_t)(direct_limit_queried ? direct_limit : 0), direct_limit_queried,
+           (uint32_t)work_alloc_rc, (uint32_t)work_map_rc, (uint64_t)work_start,
            (uint32_t)framebuffer_alloc_rc, (uint32_t)framebuffer_map_rc,
            (uint64_t)framebuffer_start, memory, framebuffer);
     if (runtime_hs_package)

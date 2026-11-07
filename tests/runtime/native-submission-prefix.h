@@ -31,7 +31,6 @@ static int suspend_point(void){return 0;}
 static int64_t os_time_get_nano(void){static int64_t t;return ++t;}
 static void flush_gpu_data(const void *p,size_t n){(void)p;(void)n;}
 static int sceKernelUsleep(uint32_t x){(void)x;return 0;}
-static int64_t sceKernelGetDirectMemorySize(void){return 1;}
 static void runtime_require_retirement(int complete){if(!complete) ++fatal;}
-static int runtime_work_acquire(int64_t limit,size_t n,uint8_t **p,int64_t *direct,size_t *bytes){(void)limit;*p=aligned_alloc(256,n);*direct=1;*bytes=n;return !*p;}
+static int runtime_work_acquire(int64_t *limit,int *queried,size_t n,uint8_t **p,int64_t *direct,size_t *bytes){(void)limit;(void)queried;*p=aligned_alloc(256,n);*direct=1;*bytes=n;return !*p;}
 static int runtime_work_release(void *p,int64_t direct,size_t n){(void)direct;(void)n;++released;free(p);return 0;}
