@@ -71,7 +71,8 @@ def _request(console_addr, lifecycle_port, command, timeout_s):
             message = "request was rejected"
         if code is not None and (type(code) is not int):
             raise LauncherError("lifecycle helper returned an invalid error code")
-        raise LauncherError(f"lifecycle helper rejected {command}: {message}")
+        detail = "" if code is None else f" (code {code}, 0x{code & 0xffffffff:08x})"
+        raise LauncherError(f"lifecycle helper rejected {command}: {message}{detail}")
     if command == "STATUS":
         if type(reply.get("running")) is not bool:
             raise LauncherError("lifecycle helper status lacks a running boolean")

@@ -17,7 +17,8 @@ import sys
 import time
 import uuid
 
-from benchmark_client import BenchmarkClient, BenchmarkError, FTPStorage
+from benchmark_client import (ActiveMountNotFound, BenchmarkClient, BenchmarkError,
+                              FTPStorage, discover_active_title_mount, is_missing_ftp_path)
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
@@ -225,6 +226,10 @@ def _validate_active_config(storage, args, token):
         raise BenchmarkError('active benchmark config must be a JSON object')
     control = config.get('control')
     capture = config.get('capture')
+    if isinstance(capture, dict) and capture.get('cpu_sampling') is True:
+        raise BenchmarkError(
+            'CPU sampling is supported only by capture-new-game.py; '
+            'disable capture.cpu_sampling for scenario runs')
     if (config.get('version') != 1 or config.get('enabled') is not True or
             not isinstance(control, dict) or control.get('enabled') is not True or
             control.get('port') != args.control_port or control.get('token') != token or
@@ -235,21 +240,38 @@ def _validate_active_config(storage, args, token):
 
 
 def _wait_for_mount(args):
-    """Wait for FTP plus the existing config sentinel; never create the mount root."""
+    """Wait for FTP plus the required sentinels; never create the mount root."""
+    args.remote_root = getattr(args, 'remote_root_override', args.remote_root)
+    args.remote_config = getattr(args, 'remote_config_override', args.remote_config)
     deadline = time.monotonic() + args.operation_timeout
     last_error = None
     while time.monotonic() < deadline:
         storage = FTPStorage(args.host, args.ftp_port, args.ftp_user, args.ftp_password,
                              timeout=min(args.ftp_timeout, max(0.1, deadline-time.monotonic())))
+        keep_open = False
         try:
             storage.connect()
+            if args.remote_root is None:
+                args.remote_root = discover_active_title_mount(
+                    storage, TITLE_ID, require_benchmark=not getattr(args, 'prepare', False))
+            if args.remote_config is None:
+                args.remote_config = _remote_join(args.remote_root, 'config/benchmark.json')
             names = {name.casefold() for name in storage.list_names(args.remote_root)}
             if 'config' in names:
+                keep_open = True
                 return storage
             last_error = BenchmarkError('FTP-visible root does not contain the expected config sentinel')
-        except (ftplib.Error, OSError, TimeoutError) as error:
+        except ActiveMountNotFound as error:
             last_error = error
-        storage.close()
+        except ftplib.error_perm as error:
+            if not is_missing_ftp_path(error):
+                raise
+            last_error = error
+        except (ftplib.error_temp, OSError, TimeoutError) as error:
+            last_error = error
+        finally:
+            if not keep_open:
+                storage.close()
         time.sleep(min(args.poll_interval, max(0.0, deadline-time.monotonic())))
     raise TimeoutError('active FTP mount did not become visible within the operation deadline') from last_error
 
@@ -278,7 +300,8 @@ def _runtime_config(args, token):
         'version': 1, 'enabled': True,
         'control': {'enabled': True, 'bind': args.bind, 'port': args.control_port,
                     'token': token},
-        'capture': {'enabled': True, 'max_frames': args.max_frames},
+        'capture': {'enabled': True, 'cpu_sampling': False,
+                    'max_frames': args.max_frames},
         'startup_scenario': '',
     }
 
@@ -587,8 +610,8 @@ def parse_args(argv=None):
     parser.add_argument('--ftp-port', type=int, default=2121)
     parser.add_argument('--ftp-user', default='anonymous')
     parser.add_argument('--ftp-password', default='benchmark')
-    parser.add_argument('--remote-root', default='/download0', help='FTP-visible active mount root; override for the observed console path')
-    parser.add_argument('--remote-config', default='/download0/config/benchmark.json', help='FTP path for the opt-in benchmark config')
+    parser.add_argument('--remote-root', default=None, help='FTP-visible active mount root; auto-discovered unless overridden')
+    parser.add_argument('--remote-config', default=None, help='FTP path for the opt-in benchmark config; defaults to <remote-root>/config/benchmark.json')
     parser.add_argument('--build-meta', type=Path,
                         help='Optional packaged buildmeta.json to archive with each run')
     parser.add_argument('--ftp-timeout', type=float, default=10)
@@ -632,8 +655,10 @@ def parse_args(argv=None):
     if not args.prepare and not args.token_file.is_file():
         parser.error(f'token file does not exist; run --prepare first: {args.token_file}')
     try:
-        FTPStorage._remote_path(args.remote_root)
-        FTPStorage._remote_path(args.remote_config)
+        if args.remote_root is not None:
+            FTPStorage._remote_path(args.remote_root)
+        if args.remote_config is not None:
+            FTPStorage._remote_path(args.remote_config)
     except ValueError as error:
         parser.error(str(error))
     return args
@@ -641,12 +666,16 @@ def parse_args(argv=None):
 
 def main(argv=None):
     args = parse_args(argv)
+    args.remote_root_override = args.remote_root
+    args.remote_config_override = args.remote_config
     scenario, scenario_bytes, _, _, _ = load_scenario(args.scenario)
     settings_bytes = args.settings.read_bytes()
     if not settings_bytes:
         raise SystemExit('settings snapshot cannot be empty')
     args.output.mkdir(parents=True, exist_ok=True)
     token = _load_token(args.token_file, create=args.prepare)
+    if args.remote_root is not None and args.remote_config is None:
+        args.remote_config = _remote_join(args.remote_root, 'config/benchmark.json')
     if args.prepare:
         prepared = _prepare(args, scenario, scenario_bytes, args.save, settings_bytes, token)
         print('Benchmark config and test copies are prepared for the next startup.')
@@ -660,7 +689,7 @@ def main(argv=None):
         launch_callback = launch_title
     else:
         launch_callback = None
-    remote_root = args.remote_root.rstrip('/')
+    remote_root = args.remote_root.rstrip('/') if args.remote_root else 'auto-discovery'
     print(f'Host benchmark protocol v1; remote workspace {remote_root}/benchmark')
     failures = []
     summaries = []

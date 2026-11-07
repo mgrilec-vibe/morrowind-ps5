@@ -179,6 +179,18 @@ def main() -> None:
     overlays = sorted(path for path in OVERLAYS.rglob("*") if path.is_file())
     if not overlays:
         raise SystemExit(f"OpenMW source overlays are missing: {OVERLAYS}")
+    required_overlays = {
+        "apps/openmw/ps5benchmark.cpp",
+        "apps/openmw/ps5benchmark.hpp",
+        "apps/openmw/ps5cpusampler.cpp",
+        "apps/openmw/ps5cpusampler.hpp",
+        "apps/openmw/ps5cpusampler-walker.hpp",
+    }
+    installed_overlay_paths = {path.relative_to(OVERLAYS).as_posix() for path in overlays}
+    missing_overlays = required_overlays - installed_overlay_paths
+    if missing_overlays:
+        raise SystemExit(
+            f"benchmark runtime overlays are missing: {', '.join(sorted(missing_overlays))}")
     receipt_path, receipt = load_receipt(source)
     overlay_changes = [path for path in overlays if overlay_needs_install(source, path, receipt)]
     patch_pending = patch_needs_apply(source)

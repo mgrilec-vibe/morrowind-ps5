@@ -6,6 +6,8 @@ import ftplib
 import json
 import math
 import posixpath
+import re
+import secrets
 import socket
 import time
 from pathlib import PurePosixPath
@@ -24,6 +26,22 @@ class ProtocolError(BenchmarkError):
     """A malformed or mismatched control-protocol response was received."""
 
 
+def is_missing_ftp_path(error):
+    message = str(error).casefold()
+    return (message.startswith('550') and
+            any(phrase in message for phrase in (
+                'no such file or directory', 'file not found',
+                'directory not found', 'does not exist')))
+
+
+class ActiveMountNotFound(BenchmarkError):
+    """No candidate title mount has the required sentinels."""
+
+
+class AmbiguousActiveMount(BenchmarkError):
+    """More than one candidate title mount has both required sentinels."""
+
+
 class BenchmarkClient:
     """One authenticated newline-JSON control connection to the game runtime."""
 
@@ -37,7 +55,7 @@ class BenchmarkClient:
         self._socket = None
         self._reader = None
         self._writer = None
-        self._request_id = 0
+        self._request_id = secrets.randbits(63)
 
     def connect(self):
         if self._socket is not None:
@@ -95,7 +113,10 @@ class BenchmarkClient:
         self.close()
 
     def request(self, command, **fields):
+        """Send one command with a client-session-unique numeric ID."""
         self.connect()
+        if self._request_id == 0xFFFFFFFFFFFFFFFF:
+            raise BenchmarkError('benchmark request ID space exhausted for this client')
         self._request_id += 1
         request_id = self._request_id
         request = dict(version=PROTOCOL_VERSION, id=request_id, token=self.token,
@@ -183,13 +204,38 @@ class FTPStorage:
         self.host, self.port = host, int(port)
         self.username, self.password, self.timeout = username, password, float(timeout)
         self.ftp = None
+        self.deadline = None
+
+    def set_deadline(self, deadline):
+        self.deadline = deadline
+        self._apply_deadline()
+
+    def _apply_deadline(self):
+        if self.deadline is None:
+            return
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('FTP operation exceeded the overall deadline')
+        self.timeout = min(self.timeout, remaining)
+        if self.ftp is not None:
+            self.ftp.timeout = self.timeout
+            if self.ftp.sock is not None:
+                self.ftp.sock.settimeout(self.timeout)
 
     def connect(self):
         if self.ftp is None:
+            self._apply_deadline()
             self.ftp = ftplib.FTP()
-            self.ftp.connect(self.host, self.port, timeout=self.timeout)
-            self.ftp.login(self.username, self.password)
-            self.ftp.set_pasv(True)
+            try:
+                self.ftp.connect(self.host, self.port, timeout=self.timeout)
+                self._apply_deadline()
+                self.ftp.login(self.username, self.password)
+                self._apply_deadline()
+                self.ftp.set_pasv(True)
+            except Exception:
+                self.ftp.close()
+                self.ftp = None
+                raise
         return self
 
     def close(self):
@@ -216,13 +262,18 @@ class FTPStorage:
 
     def list_names(self, directory):
         path = self._remote_path(directory)
+        self._apply_deadline()
         try:
-            return [posixpath.basename(value.rstrip('/')) for value in self.ftp.nlst(path)]
+            names = [posixpath.basename(value.rstrip('/')) for value in self.ftp.nlst(path)]
+            self._apply_deadline()
+            return names
         except ftplib.error_perm as error:
             if not str(error).startswith('502'):
                 raise
+        self._apply_deadline()
         lines = []
         self.ftp.retrlines(f'LIST {path}', lines.append)
+        self._apply_deadline()
         names = []
         for line in lines:
             parts = line.split(None, 8)
@@ -241,6 +292,7 @@ class FTPStorage:
                 current = '/'
                 continue
             current = posixpath.join(current, part)
+            self._apply_deadline()
             try:
                 self.ftp.mkd(current)
             except ftplib.error_perm as error:
@@ -258,15 +310,18 @@ class FTPStorage:
         remote = self._remote_path(path)
         chunks = []
         size = 0
+        self._apply_deadline()
 
         def collect(chunk):
             nonlocal size
+            self._apply_deadline()
             size += len(chunk)
             if size > max_bytes:
                 raise BenchmarkError(f'FTP file exceeds the {max_bytes}-byte download limit')
             chunks.append(chunk)
 
         self.ftp.retrbinary(f'RETR {remote}', collect)
+        self._apply_deadline()
         return b''.join(chunks)
 
     def write_bytes(self, path, data):
@@ -288,3 +343,42 @@ class FTPStorage:
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
         return data
+
+def discover_active_title_mount(storage, title_id='PPSA99630', *, require_benchmark=True):
+    """Return the unique active title download root visible over FTP.
+
+    Disable ``require_benchmark`` only while preparing the first workspace.
+    """
+    if not isinstance(title_id, str) or not re.fullmatch(r'[A-Z0-9]{9}', title_id):
+        raise ValueError('title_id must be a nine-character uppercase title identifier')
+    if type(require_benchmark) is not bool:
+        raise ValueError('require_benchmark must be a boolean')
+    try:
+        mount_names = storage.list_names('/mnt/sandbox')
+    except ftplib.error_perm as error:
+        if not is_missing_ftp_path(error):
+            raise
+        mount_names = []
+    required = {'config', 'benchmark'} if require_benchmark else {'config'}
+    sentinels = 'config and benchmark' if require_benchmark else 'config'
+    candidates = []
+    for name in mount_names:
+        if not re.fullmatch(re.escape(title_id) + r'_[0-9]{3}', name):
+            continue
+        root = f'/mnt/sandbox/{name}/download0'
+        try:
+            names = {entry.casefold() for entry in storage.list_names(root)}
+        except ftplib.error_perm as error:
+            if not is_missing_ftp_path(error):
+                raise
+            continue
+        if required.issubset(names):
+            candidates.append(root)
+    if not candidates:
+        raise ActiveMountNotFound(
+            f'no active {title_id} mount has {sentinels} sentinels')
+    if len(candidates) > 1:
+        raise AmbiguousActiveMount(
+            f'expected exactly one active {title_id} mount with config and benchmark sentinels; '
+            f'found {len(candidates)}')
+    return candidates[0]

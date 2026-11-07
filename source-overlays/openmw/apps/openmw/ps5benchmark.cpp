@@ -1,4 +1,5 @@
 #include "ps5benchmark.hpp"
+#include "ps5cpusampler.hpp"
 
 #include <yaml-cpp/yaml.h>
 
@@ -43,7 +44,7 @@ namespace
     constexpr double MaxDurationSeconds = 3600.0;
 
     enum class CaptureState { Idle, Loading, WaitingWorld, Warming, Capturing, Complete, Incomplete, Error };
-    enum class CommandType { LoadSave, RunScenario, Stop, Input, Quit };
+    enum class CommandType { LoadSave, RunScenario, NewGame, Stop, Input, Quit, Screenshot, UiAction };
 
     struct FrameRecord
     {
@@ -54,10 +55,39 @@ namespace
         uint64_t renderNs = 0;
         uint64_t luaWaitNs = 0;
         uint64_t limiterNs = 0;
+        int64_t stageInputNs = -1;
+        int64_t stageSoundNs = -1;
+        int64_t stageLuaSyncUpdateNs = -1;
+        int64_t stageStateNs = -1;
+        int64_t stageScriptNs = -1;
+        int64_t stageMechanicsNs = -1;
+        int64_t stagePhysicsNs = -1;
+        int64_t stageWorldNs = -1;
+        int64_t stageGuiNs = -1;
+        int64_t stageFocusNs = -1;
+        int64_t worldWeatherNs = -1;
+        int64_t worldNavigatorNs = -1;
+        int64_t worldPlayerNs = -1;
+        int64_t worldDebugDrawNs = -1;
+        int64_t worldSceneNs = -1;
+        int64_t worldRenderingNs = -1;
+        int64_t worldSoundNs = -1;
+        int64_t worldSpellPreloadNs = -1;
+        int64_t worldNavigationWaitNs = -1;
+        int64_t luaNewGameNs = -1;
+        int64_t luaInputEventsNs = -1;
+        int64_t luaMenuEventsNs = -1;
+        int64_t luaInputActionsNs = -1;
+        int64_t luaMenuFrameNs = -1;
+        int64_t luaPlayerFrameNs = -1;
+        int64_t luaDelayedActionsNs = -1;
+        int64_t luaUiModeChangedNs = -1;
         int32_t checkpoint = -1;
         uint32_t cellId = 0;
         float x = 0.f, y = 0.f, z = 0.f, rotX = 0.f, rotY = 0.f, rotZ = 0.f;
         uint8_t phase = 0, paused = 0, loading = 0;
+        uint64_t presentCount = 0, presentErrors = 0, presentFirstNs = 0, presentLastNs = 0, presentMaxGapNs = 0;
+        uint64_t presentSwapNs = 0;
     };
 
     struct Event
@@ -94,13 +124,14 @@ namespace
         std::string name;
         InputState input;
         uint32_t leaseMs = 0;
+        double durationSeconds = 0.0;
     };
-
     struct Config
     {
         bool enabled = false;
-        bool controlEnabled = false;
         bool captureEnabled = false;
+        bool controlEnabled = false;
+        bool cpuSampling = false;
         std::string bind = "0.0.0.0";
         uint16_t port = 9137;
         std::string token;
@@ -172,6 +203,19 @@ namespace
         std::string framesFile;
         CaptureState capture = CaptureState::Idle;
         bool completed = false;
+        bool newGameRun = false;
+        bool cpuSamplingStarted = false;
+        bool cpuSamplesWritten = false;
+        std::string cpuSamplesHash;
+        double requestedDurationSeconds = 0.0;
+        std::atomic<bool> presentCapture{false};
+        std::atomic<uint64_t> presentCount{0}, presentErrors{0}, presentFirstNs{0}, presentLastNs{0}, presentMaxGapNs{0};
+        std::atomic<uint64_t> rowPresentCount{0}, rowPresentErrors{0}, rowPresentFirstNs{0}, rowPresentLastNs{0}, rowPresentMaxGapNs{0};
+        std::atomic<uint64_t> rowPresentSwapNs{0};
+        std::atomic<uint64_t> previousPresentNs{0};
+        StageProfileSnapshot stageProfiles;
+        WorldSubstageSnapshot worldSubstages;
+        LuaPhaseSnapshot luaPhases;
         Scenario scenario;
         std::vector<FrameRecord> frames;
         FrameRecord pendingRecord;
@@ -180,6 +224,7 @@ namespace
         uint64_t pendingStartNs = 0;
         uint64_t runStartedNs = 0;
         uint64_t captureStartedNs = 0;
+        uint64_t newGameSetupNs = 0;
         uint64_t warmupStartNs = 0;
         uint64_t measuredElapsedNs = 0;
         uint64_t scenarioTimeNs = 0;
@@ -393,9 +438,14 @@ namespace
             const YAML::Node capture = root["capture"];
             if (capture)
             {
-                if (!capture.IsMap() || !requiredBool(capture, "enabled", config.captureEnabled)) throw std::runtime_error("capture_schema");
+                if (!capture.IsMap() || !requiredBool(capture, "enabled", config.captureEnabled))
+                    throw std::runtime_error("capture_schema");
+                if (capture["cpu_sampling"]
+                    && !requiredBool(capture, "cpu_sampling", config.cpuSampling))
+                    throw std::runtime_error("capture_cpu_sampling");
                 unsigned maxFrames = 36000;
-                if (capture["max_frames"] && !boundedNumber(capture, "max_frames", 1u, static_cast<unsigned>(MaxFrames), maxFrames))
+                if (capture["max_frames"]
+                    && !boundedNumber(capture, "max_frames", 1u, static_cast<unsigned>(MaxFrames), maxFrames))
                     throw std::runtime_error("capture_max_frames");
                 config.maxFrames = maxFrames;
             }
@@ -734,6 +784,7 @@ namespace
             fd_set readSet;
             FD_ZERO(&readSet); FD_SET(socket, &readSet);
             const int ready = select(socket + 1, &readSet, nullptr, nullptr, &timeout);
+            if (ready < 0 && errno == EINTR) continue;
             if (ready <= 0) return false;
             char c;
             const ssize_t received = recv(socket, &c, 1, 0);
@@ -754,13 +805,16 @@ namespace
     {
         std::string framed = line + "\n";
         size_t offset = 0;
+        const auto deadline = Clock::now() + std::chrono::seconds(1);
         while (offset < framed.size())
         {
+            if (g.stopWorker.load() || Clock::now() >= deadline) return false;
             int flags = 0;
 #ifdef MSG_NOSIGNAL
             flags = MSG_NOSIGNAL;
 #endif
             const ssize_t sent = send(socket, framed.data() + offset, framed.size() - offset, flags);
+            if (sent < 0 && errno == EINTR) continue;
             if (sent <= 0) return false;
             offset += static_cast<size_t>(sent);
         }
@@ -849,6 +903,23 @@ namespace
                         if (!safeName(runId)) throw std::runtime_error("invalid_run_id");
                         command.name += '\n'; command.name += runId;
                     }
+                    else if (name == "new_game")
+                    {
+                        command.type = CommandType::NewGame;
+                        if (!request["run_id"] || !request["duration_seconds"])
+                            throw std::runtime_error("missing_run_id_or_duration");
+                        command.name = request["run_id"].as<std::string>();
+                        if (!safeName(command.name)) throw std::runtime_error("invalid_run_id");
+                        if (!boundedNumber(request, "duration_seconds", 0.0, MaxDurationSeconds,
+                            command.durationSeconds) || command.durationSeconds <= 0.0)
+                            throw std::runtime_error("invalid_duration_seconds");
+                    }
+                    else if (name == "screenshot") command.type = CommandType::Screenshot;
+                    else if (name == "ui_action")
+                    {
+                        command.type = CommandType::UiAction;
+                        command.name = request["action"] ? request["action"].as<std::string>() : std::string();
+                    }
                     else if (name == "stop_capture") command.type = CommandType::Stop;
                     else if (name == "quit") command.type = CommandType::Quit;
                     else if (name == "input_state")
@@ -865,10 +936,16 @@ namespace
                         const bool active = current == CaptureState::Loading || current == CaptureState::WaitingWorld
                             || current == CaptureState::Warming || current == CaptureState::Capturing;
                         if (command.type == CommandType::LoadSave && active) transitionError = "run_or_load_active";
+                        else if (command.type == CommandType::NewGame && active) transitionError = "run_active";
+                        else if (command.type == CommandType::Screenshot && active) transitionError = "capture_active";
+                        else if (command.type == CommandType::UiAction && active) transitionError = "capture_active";
+                        else if (command.type == CommandType::UiAction && g.callbacks.screenshotBusy
+                            && g.callbacks.screenshotBusy()) transitionError = "screenshot_active";
                         else if (command.type == CommandType::RunScenario
                             && (!g.published.ready || g.published.loadedSave.empty() || active)) transitionError = "save_not_ready";
-                        else if (command.type == CommandType::Stop
-                            && current != CaptureState::Warming && current != CaptureState::Capturing) transitionError = "no_active_run";
+                        else if (command.type == CommandType::Stop && current != CaptureState::Warming
+                            && current != CaptureState::Capturing && current != CaptureState::WaitingWorld)
+                            transitionError = "no_active_run";
                     }
                     if (transitionError)
                     {
@@ -900,29 +977,79 @@ namespace
     }
 
 
-    void finalizeCapture(const char* status, const char* reason)
+    void finalizeCapture(const char* status, std::string reason)
     {
         if (g.outputFinalized) return;
         g.outputFinalized = true;
+        g.presentCapture.store(false, std::memory_order_release);
+        const bool samplingWasStarted = g.cpuSamplingStarted;
+        if (samplingWasStarted)
+        {
+            std::string samplingError;
+            if (!CpuSampling::stop(samplingError))
+            {
+                if (!reason.empty()) reason += "; ";
+                reason += "cpu_sampling_stop_failed: " + samplingError;
+            }
+            g.cpuSamplingStarted = false;
+        }
+        const uint64_t presentCount = g.presentCount.load(std::memory_order_relaxed);
+        const uint64_t presentErrors = g.presentErrors.load(std::memory_order_relaxed);
+        const uint64_t presentFirstNs = g.presentFirstNs.load(std::memory_order_relaxed);
+        const uint64_t presentLastNs = g.presentLastNs.load(std::memory_order_relaxed);
+        const uint64_t presentMaxGapNs = g.presentMaxGapNs.load(std::memory_order_relaxed);
         const uint64_t ended = nowNs();
-        g.capture = std::string_view(status) == "complete" ? CaptureState::Complete : CaptureState::Incomplete;
-        g.lastError = reason ? reason : "";
+        const bool completeRequested = std::string_view(status) == "complete";
+        g.capture = completeRequested && reason.empty() ? CaptureState::Complete : CaptureState::Incomplete;
+        g.lastError = reason;
         g.completed = false;
         const auto runDir = g.workspace / g.runPath;
         std::error_code ec;
         std::filesystem::create_directories(runDir, ec);
         if (ec) { g.capture = CaptureState::Error; g.lastError = "output_directory_failed"; return; }
+        if (samplingWasStarted)
+        {
+            std::string samplingError;
+            if (!CpuSampling::writeSamples(runDir / "cpu-samples.json", samplingError))
+            {
+                if (!g.lastError.empty()) g.lastError += "; ";
+                g.lastError += "cpu_sampling_write_failed: " + samplingError;
+                g.capture = CaptureState::Incomplete;
+            }
+            else
+            {
+                g.cpuSamplesHash = sha256File(runDir / "cpu-samples.json");
+                if (g.cpuSamplesHash.empty())
+                {
+                    if (!g.lastError.empty()) g.lastError += "; ";
+                    g.lastError += "cpu_sampling_hash_failed";
+                    g.capture = CaptureState::Incomplete;
+                }
+                else g.cpuSamplesWritten = true;
+            }
+        }
         const std::filesystem::path framesPath = runDir / "frames.csv";
         std::ofstream csv(framesPath, std::ios::binary | std::ios::trunc);
         if (!csv) { g.capture = CaptureState::Error; g.lastError = "frames_open_failed"; return; }
-        csv << "frame_id,phase,scenario_time_ns,outer_interval_ns,update_ns,render_ns,lua_wait_ns,limiter_ns,checkpoint_index,paused,loading,cell_id,player_x,player_y,player_z,player_rot_x,player_rot_y,player_rot_z\n";
+        csv << "frame_id,phase,scenario_time_ns,outer_interval_ns,update_ns,render_ns,lua_wait_ns,limiter_ns,checkpoint_index,paused,loading,cell_id,player_x,player_y,player_z,player_rot_x,player_rot_y,player_rot_z,present_count,present_errors,present_first_ns,present_last_ns,present_max_gap_ns,swap_ns,stage_input_ns,stage_sound_ns,stage_lua_sync_update_ns,stage_state_ns,stage_script_ns,stage_mechanics_ns,stage_physics_ns,stage_world_ns,stage_gui_ns,world_weather_ns,world_navigator_ns,world_player_ns,world_debug_draw_ns,world_scene_ns,world_rendering_ns,world_sound_ns,world_spell_preload_ns,world_navigation_wait_ns,lua_new_game_ns,lua_input_events_ns,lua_menu_events_ns,lua_input_actions_ns,lua_menu_frame_ns,lua_player_frame_ns,lua_delayed_actions_ns,lua_ui_mode_changed_ns,stage_focus_ns\n";
         for (const FrameRecord& record : g.frames)
         {
             csv << record.frameId << ",capture," << record.scenarioTimeNs << ',' << record.outerNs
                 << ',' << record.updateNs << ',' << record.renderNs << ',' << record.luaWaitNs << ',' << record.limiterNs << ','
                 << record.checkpoint << ',' << unsigned(record.paused) << ',' << unsigned(record.loading) << ',' << record.cellId << ','
                 << std::setprecision(9) << record.x << ',' << record.y << ',' << record.z << ','
-                << record.rotX << ',' << record.rotY << ',' << record.rotZ << '\n';
+                << record.rotX << ',' << record.rotY << ',' << record.rotZ << ',' << record.presentCount << ','
+                << record.presentErrors << ',' << record.presentFirstNs << ',' << record.presentLastNs << ','
+                << record.presentMaxGapNs << ',' << record.presentSwapNs << ',' << record.stageInputNs << ','
+                << record.stageSoundNs << ',' << record.stageLuaSyncUpdateNs << ',' << record.stageStateNs << ','
+                << record.stageScriptNs << ',' << record.stageMechanicsNs << ',' << record.stagePhysicsNs << ','
+                << record.stageWorldNs << ',' << record.stageGuiNs << ',' << record.worldWeatherNs << ','
+                << record.worldNavigatorNs << ',' << record.worldPlayerNs << ',' << record.worldDebugDrawNs << ','
+                << record.worldSceneNs << ',' << record.worldRenderingNs << ',' << record.worldSoundNs << ','
+                << record.worldSpellPreloadNs << ',' << record.worldNavigationWaitNs << ','
+                << record.luaNewGameNs << ',' << record.luaInputEventsNs << ',' << record.luaMenuEventsNs << ','
+                << record.luaInputActionsNs << ',' << record.luaMenuFrameNs << ',' << record.luaPlayerFrameNs << ','
+                << record.luaDelayedActionsNs << ',' << record.luaUiModeChangedNs << ',' << record.stageFocusNs << '\n';
         }
         csv.flush();
         if (!csv) { g.capture = CaptureState::Error; g.lastError = "frames_write_failed"; return; }
@@ -940,10 +1067,21 @@ namespace
         std::ofstream manifest(manifestPath, std::ios::binary | std::ios::trunc);
         if (!manifest) { g.capture = CaptureState::Error; g.lastError = "manifest_open_failed"; return; }
         manifest << "{\"schema_version\":1,\"run_id\":\"" << jsonEscape(g.runId) << "\",\"status\":\""
-            << (g.capture == CaptureState::Complete ? "complete" : "incomplete") << "\",\"frame_count\":" << g.frames.size()
-            << ",\"frame_capacity\":" << g.config.maxFrames << ",\"reason\":\"" << jsonEscape(g.lastError)
-            << "\",\"started_at_ns\":" << g.runStartedNs << ",\"ended_at_ns\":" << ended
-            << ",\"duration_ns\":" << (ended >= g.runStartedNs ? ended - g.runStartedNs : 0)
+            << (g.capture == CaptureState::Complete ? "complete" : "incomplete") << "\""
+            << ",\"frame_count\":" << g.frames.size() << ",\"frame_capacity\":" << g.config.maxFrames
+            << (g.config.cpuSampling ? ",\"cpu_sampling_enabled\":true" : "")
+            << (g.cpuSamplesWritten ? ",\"cpu_samples_file\":\"cpu-samples.json\",\"cpu_samples_sha256\":\""
+                                    + g.cpuSamplesHash + "\"" : "")
+            << (g.newGameRun ? ",\"capture_source\":\"new_game\"" : "")
+            << ",\"new_game_setup_ns\":" << (g.newGameRun ? g.newGameSetupNs : 0)
+            << ",\"requested_duration_seconds\":" << std::setprecision(12) << g.requestedDurationSeconds
+            << ",\"present_count\":" << presentCount << ",\"present_errors\":" << presentErrors
+            << ",\"present_first_ns\":" << presentFirstNs << ",\"present_last_ns\":" << presentLastNs
+            << ",\"present_max_gap_ns\":" << presentMaxGapNs
+            << ",\"present_evidence\":\"egl_swap_completion\""
+            << ",\"reason\":\"" << jsonEscape(g.lastError) << "\",\"started_at_ns\":" << g.runStartedNs
+            << ",\"ended_at_ns\":" << ended << ",\"duration_ns\":"
+            << (g.newGameRun ? g.measuredElapsedNs : ended >= g.runStartedNs ? ended - g.runStartedNs : 0)
             << ",\"frames_file\":\"frames.csv\",\"frames_sha256\":\"" << framesHash << "\"}\n";
         manifest.flush();
         if (!manifest) { g.capture = CaptureState::Error; g.lastError = "manifest_write_failed"; return; }
@@ -951,7 +1089,7 @@ namespace
         if (!manifest) { g.capture = CaptureState::Error; g.lastError = "manifest_write_failed"; return; }
         g.framesFile = "frames.csv";
         g.manifestFile = "runs/" + g.runId + "/manifest.json";
-        g.completed = g.capture == CaptureState::Complete;
+        g.completed = true;
     }
 
     bool containedRegularSave(const std::string& save)
@@ -990,6 +1128,9 @@ namespace
         g.nextEvent = g.nextCheckpoint = 0;
         g.activeCheckpoint = -1;
         g.outputFinalized = false;
+        g.cpuSamplingStarted = false;
+        g.cpuSamplesWritten = false;
+        g.cpuSamplesHash.clear();
         g.runInvalid = false;
         g.completed = false;
         g.lastError.clear();
@@ -997,6 +1138,12 @@ namespace
         g.framesFile.clear();
         g.pendingRecordValid = false;
         g.scenarioLoaded = !loadSave;
+        g.newGameRun = false;
+        g.newGameSetupNs = 0;
+        g.presentCount = 0; g.presentErrors = 0; g.presentFirstNs = 0;
+        g.presentLastNs = 0; g.presentMaxGapNs = 0; g.previousPresentNs = 0;
+        g.rowPresentCount = 0; g.rowPresentErrors = 0; g.rowPresentFirstNs = 0;
+        g.rowPresentLastNs = 0; g.rowPresentMaxGapNs = 0; g.rowPresentSwapNs = 0;
         g.capture = loadSave ? CaptureState::Loading : CaptureState::Warming;
         g.gameState = loadSave ? "loading" : "ready";
         g.networkRun = networkControlled;
@@ -1031,7 +1178,7 @@ namespace
         publishInput();
     }
 
-    void failRun(const char* reason)
+    void failRun(const std::string& reason)
     {
         g.runInvalid = true;
         g.lastError = reason;
@@ -1043,15 +1190,43 @@ namespace
 
     void startCapture()
     {
-        if (g.capture != CaptureState::Warming) return;
+        if (g.capture != CaptureState::Warming && g.capture != CaptureState::WaitingWorld) return;
+        if (g.callbacks.screenshotBusy && g.callbacks.screenshotBusy())
+        {
+            if (g.capture == CaptureState::WaitingWorld)
+            {
+                g.runInvalid = true;
+                clearInput();
+                finalizeCapture("incomplete", "screenshot_pending_at_capture_start");
+            }
+            else failRun("screenshot_pending_at_capture_start");
+            return;
+        }
+        if (g.config.cpuSampling)
+        {
+            std::string samplingError;
+            if (!CpuSampling::start(samplingError))
+            {
+                g.capture = CaptureState::Capturing;
+                failRun("cpu_sampling_start_failed: " + samplingError);
+                return;
+            }
+            g.cpuSamplingStarted = true;
+            CpuSampling::setFrameId(static_cast<uint32_t>(g.frames.size() + 1));
+        }
         g.capture = CaptureState::Capturing;
         g.captureStartedNs = nowNs();
+        g.newGameSetupNs = g.newGameRun && g.captureStartedNs >= g.runStartedNs
+            ? g.captureStartedNs - g.runStartedNs : 0;
         g.runStartedNs = g.captureStartedNs;
         g.measuredElapsedNs = 0;
+        g.stageProfiles = StageProfileSnapshot{};
+        g.worldSubstages = WorldSubstageSnapshot{};
         g.pendingRecordValid = false;
+        g.presentCapture.store(true, std::memory_order_release);
     }
 
-    void processCommand(const Command& command, const GameStateSnapshot& snapshot)
+    void processCommand(const Command& command, GameStateSnapshot& snapshot)
     {
         if (command.id)
         {
@@ -1085,13 +1260,15 @@ namespace
                 break;
             case CommandType::RunScenario:
             {
-                const size_t split = command.name.find('\n');
-                if (split == std::string::npos) { reject("invalid_run_request"); g.capture = CaptureState::Error; break; }
                 if (g.capture == CaptureState::Capturing || g.capture == CaptureState::Warming
                     || g.capture == CaptureState::Loading || g.capture == CaptureState::WaitingWorld)
                 { reject("run_active"); break; }
+                const size_t split = command.name.find('\n');
+                if (split == std::string::npos) { reject("invalid_run_request"); g.capture = CaptureState::Error; break; }
                 const std::string scenarioName = command.name.substr(0, split);
                 const std::string requestedRunId = command.name.substr(split + 1);
+                if (g.callbacks.screenshotBusy && g.callbacks.screenshotBusy())
+                { reject("screenshot_active"); break; }
                 g.runId = requestedRunId;
                 g.completed = false;
                 g.manifestFile.clear();
@@ -1106,11 +1283,103 @@ namespace
                     reject("scenario_rejected");
                 break;
             }
+            case CommandType::NewGame:
+            {
+                if (g.capture == CaptureState::Capturing || g.capture == CaptureState::Warming
+                    || g.capture == CaptureState::Loading || g.capture == CaptureState::WaitingWorld)
+                { reject("run_active"); break; }
+                if (g.callbacks.screenshotBusy && g.callbacks.screenshotBusy())
+                { reject("screenshot_active"); break; }
+                if (!g.config.captureEnabled || !g.callbacks.newGame)
+                { reject("new_game_unavailable"); g.capture = CaptureState::Error; break; }
+                g.runId = command.name;
+                g.runPath = "runs/" + command.name;
+                g.manifestFile.clear();
+                g.framesFile.clear();
+                g.completed = false;
+                g.outputFinalized = false;
+                g.cpuSamplingStarted = false;
+                g.cpuSamplesWritten = false;
+                g.cpuSamplesHash.clear();
+                g.newGameRun = true;
+                g.requestedDurationSeconds = command.durationSeconds;
+                g.newGameSetupNs = 0;
+                std::error_code ec;
+                if (std::filesystem::exists(g.workspace / g.runPath, ec) || ec)
+                { reject("run_id_exists"); g.capture = CaptureState::Error; break; }
+                std::filesystem::create_directories(g.workspace / "runs", ec);
+                if (ec)
+                { reject("output_directory_failed"); g.capture = CaptureState::Error; break; }
+                g.frames.clear();
+                g.frames.reserve(g.config.maxFrames);
+                g.measuredElapsedNs = 0;
+                g.runStartedNs = nowNs();
+                g.captureStartedNs = 0;
+                g.pendingRecordValid = false;
+                g.presentCount = 0; g.presentErrors = 0; g.presentFirstNs = 0;
+                g.presentLastNs = 0; g.presentMaxGapNs = 0; g.previousPresentNs = 0;
+                g.rowPresentCount = 0; g.rowPresentErrors = 0; g.rowPresentFirstNs = 0;
+                g.rowPresentLastNs = 0; g.rowPresentMaxGapNs = 0; g.rowPresentSwapNs = 0;
+                g.networkRun = true;
+                g.loadedSave.clear();
+                g.scenarioLoaded = false;
+                g.scenario = Scenario{};
+                g.nextEvent = 0;
+                g.nextCheckpoint = 0;
+                g.activeCheckpoint = -1;
+                clearInput();
+                g.capture = CaptureState::WaitingWorld;
+                g.gameState = "loading";
+                try
+                {
+                    g.callbacks.newGame();
+                    if (g.callbacks.refreshSnapshot)
+                    {
+                        g.callbacks.refreshSnapshot(snapshot);
+                        g.ready = snapshot.ready;
+                        g.loading = snapshot.loading;
+                        g.paused = snapshot.paused;
+                        g.playerX = snapshot.playerX; g.playerY = snapshot.playerY; g.playerZ = snapshot.playerZ;
+                        g.playerRotX = snapshot.playerRotX; g.playerRotY = snapshot.playerRotY; g.playerRotZ = snapshot.playerRotZ;
+                        g.simulationNow = snapshot.simulationSeconds;
+                        if (g.cellName != snapshot.cellName)
+                        {
+                            if (snapshot.cellName.empty()) g.cellName.clear();
+                            else g.cellName.assign(snapshot.cellName.data(), snapshot.cellName.size());
+                            ++g.cellId;
+                        }
+                        g.gameState = snapshot.loading ? "loading"
+                            : snapshot.ready ? (snapshot.paused ? "paused" : "ready") : "menu";
+                        if (snapshot.ready && !snapshot.loading && !snapshot.paused)
+                        {
+                            g.simulationOrigin = snapshot.simulationSeconds;
+                            g.scenarioTimeNs = 0;
+                            g.scenario.durationNs = static_cast<uint64_t>(
+                                std::ceil(g.requestedDurationSeconds * 1e9));
+                            startCapture();
+                        }
+                    }
+                }
+                catch (...)
+                {
+                    g.capture = CaptureState::Error;
+                    g.lastError = "new_game_callback_failed";
+                    reject("new_game_callback_failed");
+                }
+                break;
+            }
             case CommandType::Stop:
-                if (g.capture == CaptureState::Capturing || g.capture == CaptureState::Warming)
+                if (g.capture == CaptureState::Capturing || g.capture == CaptureState::Warming
+                    || g.capture == CaptureState::WaitingWorld)
                 {
                     clearInput();
-                    finalizeCapture("incomplete", "stopped_by_command");
+                    if (g.capture == CaptureState::WaitingWorld)
+                    {
+                        g.presentCapture.store(false, std::memory_order_release);
+                        g.capture = CaptureState::Error;
+                        reject("stopped_before_world_ready");
+                    }
+                    else finalizeCapture("incomplete", "stopped_by_command");
                 }
                 else reject("no_active_run");
                 break;
@@ -1122,6 +1391,33 @@ namespace
                 g.inputIsManual = true;
                 g.leaseDeadline = Clock::now() + std::chrono::milliseconds(command.leaseMs);
                 publishInput();
+                break;
+            case CommandType::Screenshot:
+                if (g.capture == CaptureState::Capturing || g.capture == CaptureState::Warming
+                    || g.capture == CaptureState::Loading || g.capture == CaptureState::WaitingWorld)
+                { reject("capture_active"); break; }
+                if (!g.callbacks.screenshot) { reject("screenshot_unavailable"); break; }
+                if (g.callbacks.screenshotBusy && g.callbacks.screenshotBusy())
+                { reject("screenshot_active"); break; }
+                try { g.callbacks.screenshot(); }
+                catch (...) { reject("screenshot_callback_failed"); }
+                break;
+            case CommandType::UiAction:
+                if (g.capture == CaptureState::Capturing || g.capture == CaptureState::Warming
+                    || g.capture == CaptureState::Loading || g.capture == CaptureState::WaitingWorld)
+                { reject("capture_active"); break; }
+                if (g.callbacks.screenshotBusy && g.callbacks.screenshotBusy())
+                { reject("screenshot_active"); break; }
+                if (command.name != "menu" && command.name != "settings"
+                    && command.name != "settings_scripts" && command.name != "close_settings")
+                { reject("invalid_action"); break; }
+                if (!g.callbacks.uiAction) { reject("ui_action_unavailable"); break; }
+                try
+                {
+                    if (!g.callbacks.uiAction(command.name))
+                        reject("ui_action_failed");
+                }
+                catch (...) { reject("ui_action_failed"); }
                 break;
             case CommandType::Quit:
                 clearInput();
@@ -1245,6 +1541,12 @@ void bindCallbacks(Callbacks callbacks)
 bool enabled() { return g.config.enabled; }
 bool controlEnabled() { return g.config.enabled && g.config.controlEnabled; }
 bool captureEnabled() { return g.config.enabled && g.config.captureEnabled; }
+bool captureInProgress() { return g.config.enabled && g.config.captureEnabled && g.capture == CaptureState::Capturing; }
+bool diagnosticCaptureEnabled()
+{
+    return g.config.enabled && g.config.captureEnabled && g.config.cpuSampling
+        && g.capture == CaptureState::Capturing;
+}
 bool inputActive() { return g.config.enabled && g.inputSnapshotActive.load(std::memory_order_acquire); }
 
 void applyIsolatedPaths(std::filesystem::path& config, std::filesystem::path& user, std::filesystem::path& cache)
@@ -1255,9 +1557,10 @@ void applyIsolatedPaths(std::filesystem::path& config, std::filesystem::path& us
     cache = g.workspace / "cache";
 }
 
-void gameThreadPump(const GameStateSnapshot& snapshot)
+void gameThreadPump(const GameStateSnapshot& initialSnapshot)
 {
     if (!g.config.enabled) return;
+    GameStateSnapshot snapshot = initialSnapshot;
     g.haveSnapshot = true;
     g.ready = snapshot.ready;
     g.loading = snapshot.loading;
@@ -1326,6 +1629,14 @@ void gameThreadPump(const GameStateSnapshot& snapshot)
         }
     }
 
+    if (g.capture == CaptureState::WaitingWorld && g.newGameRun
+        && snapshot.ready && !snapshot.loading && !snapshot.paused)
+    {
+        g.simulationOrigin = snapshot.simulationSeconds;
+        g.scenarioTimeNs = 0;
+        g.scenario.durationNs = static_cast<uint64_t>(std::ceil(g.requestedDurationSeconds * 1e9));
+        startCapture();
+    }
     if (g.capture == CaptureState::Warming || g.capture == CaptureState::Capturing)
     {
         if (!snapshot.ready || snapshot.loading || snapshot.paused)
@@ -1400,9 +1711,29 @@ void frameStart()
     if (!g.config.enabled || !g.config.captureEnabled) return;
     const uint64_t now = nowNs();
     closePendingFrame(now);
+    if (g.cpuSamplingStarted)
+        CpuSampling::setFrameId(static_cast<uint32_t>(g.frames.size() + 1));
+    g.worldSubstages = WorldSubstageSnapshot{};
+    g.luaPhases = LuaPhaseSnapshot{};
     g.frameStartNs = now;
     publishStatus();
 }
+
+void frameWorldSubstages(const WorldSubstageSnapshot& substages)
+{
+    g.worldSubstages = substages;
+}
+
+void frameLuaPhases(const LuaPhaseSnapshot& phases)
+{
+    g.luaPhases = phases;
+}
+
+void frameProfiles(const StageProfileSnapshot& profiles)
+{
+    g.stageProfiles = profiles;
+}
+
 
 void frameEnd(uint64_t updateNs, uint64_t renderNs, uint64_t luaWaitNs, uint64_t limiterNs)
 {
@@ -1415,6 +1746,33 @@ void frameEnd(uint64_t updateNs, uint64_t renderNs, uint64_t luaWaitNs, uint64_t
     record.renderNs = renderNs;
     record.luaWaitNs = luaWaitNs;
     record.limiterNs = limiterNs;
+    record.stageInputNs = g.stageProfiles.inputNs;
+    record.stageSoundNs = g.stageProfiles.soundNs;
+    record.stageLuaSyncUpdateNs = g.stageProfiles.luaSyncUpdateNs;
+    record.stageStateNs = g.stageProfiles.stateNs;
+    record.stageScriptNs = g.stageProfiles.scriptNs;
+    record.stageMechanicsNs = g.stageProfiles.mechanicsNs;
+    record.stagePhysicsNs = g.stageProfiles.physicsNs;
+    record.stageWorldNs = g.stageProfiles.worldNs;
+    record.worldWeatherNs = g.worldSubstages.weatherNs;
+    record.worldNavigatorNs = g.worldSubstages.navigatorNs;
+    record.worldPlayerNs = g.worldSubstages.playerNs;
+    record.worldDebugDrawNs = g.worldSubstages.debugDrawNs;
+    record.worldSceneNs = g.worldSubstages.sceneNs;
+    record.worldRenderingNs = g.worldSubstages.renderingNs;
+    record.worldSoundNs = g.worldSubstages.soundNs;
+    record.worldSpellPreloadNs = g.worldSubstages.spellPreloadNs;
+    record.worldNavigationWaitNs = g.worldSubstages.navigationWaitNs;
+    record.stageGuiNs = g.stageProfiles.guiNs;
+    record.stageFocusNs = g.stageProfiles.focusNs;
+    record.luaNewGameNs = g.luaPhases.newGameNs;
+    record.luaInputEventsNs = g.luaPhases.inputEventsNs;
+    record.luaMenuEventsNs = g.luaPhases.menuEventsNs;
+    record.luaInputActionsNs = g.luaPhases.inputActionsNs;
+    record.luaMenuFrameNs = g.luaPhases.menuFrameNs;
+    record.luaPlayerFrameNs = g.luaPhases.playerFrameNs;
+    record.luaDelayedActionsNs = g.luaPhases.delayedActionsNs;
+    record.luaUiModeChangedNs = g.luaPhases.uiModeChangedNs;
     record.checkpoint = g.activeCheckpoint;
     record.cellId = g.cellId;
     record.x = g.playerX;
@@ -1425,6 +1783,12 @@ void frameEnd(uint64_t updateNs, uint64_t renderNs, uint64_t luaWaitNs, uint64_t
     record.rotZ = g.playerRotZ;
     record.paused = g.paused;
     record.loading = g.loading;
+    record.presentCount = g.rowPresentCount.exchange(0, std::memory_order_relaxed);
+    record.presentErrors = g.rowPresentErrors.exchange(0, std::memory_order_relaxed);
+    record.presentFirstNs = g.rowPresentFirstNs.exchange(0, std::memory_order_relaxed);
+    record.presentLastNs = g.rowPresentLastNs.exchange(0, std::memory_order_relaxed);
+    record.presentMaxGapNs = g.rowPresentMaxGapNs.exchange(0, std::memory_order_relaxed);
+    record.presentSwapNs = g.rowPresentSwapNs.exchange(0, std::memory_order_relaxed);
     g.pendingRecord = record;
     g.pendingStartNs = std::max(g.frameStartNs, g.captureStartedNs);
     g.pendingRecordValid = true;
@@ -1493,6 +1857,38 @@ float actionValue(Action action)
         case Action::Sneak: return input.sneak ? 1.f : 0.f;
     }
     return 0.5f;
+}
+
+extern "C" void openmw_ps5_benchmark_present(int success, uint64_t durationNs)
+{
+    if (!g.config.enabled || !g.config.captureEnabled
+        || !g.presentCapture.load(std::memory_order_acquire)) return;
+    g.rowPresentSwapNs.fetch_add(durationNs, std::memory_order_relaxed);
+    if (!success)
+    {
+        g.presentErrors.fetch_add(1, std::memory_order_relaxed);
+        g.rowPresentErrors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const uint64_t now = nowNs();
+    const uint64_t relative = now >= g.captureStartedNs ? now - g.captureStartedNs : 0;
+    const uint64_t priorCount = g.presentCount.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t priorRowCount = g.rowPresentCount.fetch_add(1, std::memory_order_relaxed);
+    if (priorCount == 0) g.presentFirstNs.store(relative, std::memory_order_relaxed);
+    if (priorRowCount == 0) g.rowPresentFirstNs.store(relative, std::memory_order_relaxed);
+    const uint64_t previous = g.previousPresentNs.exchange(relative, std::memory_order_relaxed);
+    g.presentLastNs.store(relative, std::memory_order_relaxed);
+    g.rowPresentLastNs.store(relative, std::memory_order_relaxed);
+    if (previous)
+    {
+        const uint64_t gap = relative - previous;
+        uint64_t maxGap = g.presentMaxGapNs.load(std::memory_order_relaxed);
+        while (gap > maxGap && !g.presentMaxGapNs.compare_exchange_weak(maxGap, gap,
+            std::memory_order_relaxed)) {}
+        maxGap = g.rowPresentMaxGapNs.load(std::memory_order_relaxed);
+        while (gap > maxGap && !g.rowPresentMaxGapNs.compare_exchange_weak(maxGap, gap,
+            std::memory_order_relaxed)) {}
+    }
 }
 
 void shutdown()

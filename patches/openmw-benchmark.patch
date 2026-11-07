@@ -7,7 +7,7 @@ diff --git a/apps/openmw/CMakeLists.txt b/apps/openmw/CMakeLists.txt
  )
 +
 +if(PS5)
-+    list(APPEND OPENMW_SOURCES ps5benchmark.cpp)
++    list(APPEND OPENMW_SOURCES ps5benchmark.cpp ps5cpusampler.cpp)
 +endif()
  
  set(OPENMW_RESOURCES
@@ -18,47 +18,99 @@ diff --git a/apps/openmw/CMakeLists.txt b/apps/openmw/CMakeLists.txt
  )
 +
 +if(PS5)
-+    list(APPEND OPENMW_HEADERS ps5benchmark.hpp)
++    list(APPEND OPENMW_HEADERS ps5benchmark.hpp ps5cpusampler.hpp)
 +endif()
  
  source_group(apps/openmw FILES main.cpp androidmain.cpp ${OPENMW_SOURCES} ${OPENMW_HEADERS} ${OPENMW_RESOURCES})
  
 diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
+index 9d8e130..3aa1629 100644
 --- a/apps/openmw/engine.cpp
 +++ b/apps/openmw/engine.cpp
-@@ -4,6 +4,7 @@
+@@ -1,9 +1,13 @@
+ #include "engine.hpp"
+ 
+ #include <cerrno>
++#include <cmath>
  #include <chrono>
  #include <future>
  #include <system_error>
 +#include <stdexcept>
++
++#include <limits>
  
  #include <osgDB/ReaderWriter>
  #include <osgDB/Registry>
-@@ -55,6 +56,11 @@
- #include <components/settings/values.hpp>
+@@ -56,6 +60,11 @@
  
  #include "mwinput/inputmanagerimp.hpp"
-+
+ 
 +#ifdef __PROSPERO__
 +#include "mwinput/actions.hpp"
 +#include "ps5benchmark.hpp"
 +#endif
- 
++
  #include "mwgui/windowmanagerimp.hpp"
  
-@@ -193,7 +199,10 @@
+ #include "mwlua/luamanagerimp.hpp"
+@@ -193,7 +202,26 @@ bool OMW::Engine::frame(unsigned frameNumber, float frametime)
      const osg::Timer* const timer = osg::Timer::instance();
      osg::Stats* const stats = mViewer->getViewerStats();
  #ifdef __PROSPERO__
 -    const osg::Timer_t ps5FrameStart = timer->tick();
-+    const bool benchmarkCapture = MWPS5Benchmark::captureEnabled();
++    const bool benchmarkCapture = MWPS5Benchmark::captureInProgress();
++    const bool benchmarkProfileCapture = MWPS5Benchmark::diagnosticCaptureEnabled();
++    const bool benchmarkStatsCollectionChanged
++        = benchmarkProfileCapture && !stats->collectStats("engine");
++    if (benchmarkStatsCollectionChanged)
++        stats->collectStats("engine", true);
++    struct RestoreBenchmarkStats
++    {
++        osg::Stats& stats;
++        bool changed;
++        ~RestoreBenchmarkStats()
++        {
++            if (changed)
++                stats.collectStats("engine", false);
++        }
++    } restoreBenchmarkStats{*stats, benchmarkStatsCollectionChanged};
++
 +    using BenchmarkClock = std::chrono::steady_clock;
 +    const BenchmarkClock::time_point benchmarkUpdateStart
 +        = benchmarkCapture ? BenchmarkClock::now() : BenchmarkClock::time_point{};
  #endif
  
      mEnvironment.setFrameDuration(frametime);
-@@ -355,22 +364,27 @@
+@@ -351,26 +379,56 @@ bool OMW::Engine::frame(unsigned frameNumber, float frametime)
+         mWorld->updateFocusObject();
+     }
+ 
++#ifdef __PROSPERO__
++    if (benchmarkProfileCapture)
++    {
++        const auto profileDurationNs = [stats, frameNumber](const UserStats& profile) -> int64_t {
++            double seconds = 0.0;
++            if (!stats->getAttribute(frameNumber, profile.mTaken, seconds) || !std::isfinite(seconds) || seconds < 0.0
++                || seconds >= static_cast<double>(std::numeric_limits<int64_t>::max()) / 1e9)
++                return -1;
++            return static_cast<int64_t>(seconds * 1e9);
++        };
++        MWPS5Benchmark::StageProfileSnapshot profiles;
++        profiles.inputNs = profileDurationNs(UserStatsValue<UserStatsType::Input>::sValue);
++        profiles.soundNs = profileDurationNs(UserStatsValue<UserStatsType::Sound>::sValue);
++        profiles.luaSyncUpdateNs = profileDurationNs(UserStatsValue<UserStatsType::LuaSyncUpdate>::sValue);
++        profiles.stateNs = profileDurationNs(UserStatsValue<UserStatsType::State>::sValue);
++        profiles.scriptNs = profileDurationNs(UserStatsValue<UserStatsType::Script>::sValue);
++        profiles.mechanicsNs = profileDurationNs(UserStatsValue<UserStatsType::Mechanics>::sValue);
++        profiles.physicsNs = profileDurationNs(UserStatsValue<UserStatsType::Physics>::sValue);
++        profiles.worldNs = profileDurationNs(UserStatsValue<UserStatsType::World>::sValue);
++        profiles.guiNs = profileDurationNs(UserStatsValue<UserStatsType::Gui>::sValue);
++        profiles.focusNs = profileDurationNs(UserStatsValue<UserStatsType::Focus>::sValue);
++        MWPS5Benchmark::frameProfiles(profiles);
++    }
++#endif
++
+     // if there is a separate Lua thread, it starts the update now
      mLuaWorker->allowUpdate(frameStart, frameNumber, *stats);
  
  #ifdef __PROSPERO__
@@ -95,7 +147,7 @@ diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
  #endif
  
      return true;
-@@ -864,6 +878,26 @@
+@@ -864,6 +922,79 @@ void OMW::Engine::prepareEngine()
      mEnvironment.setWorldModel(mWorld->getWorldModel());
      mEnvironment.setESMStore(mWorld->getStore());
  
@@ -115,14 +167,67 @@ diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
 +            if (mStateManager->getState() != MWBase::StateManager::State_Running)
 +                throw std::runtime_error("benchmark save failed to load");
 +        },
++        [this] {
++            mWindowManager->removeGuiMode(MWGui::GM_MainMenu);
++            mStateManager->newGame(false);
++            if (mStateManager->getState() != MWBase::StateManager::State_Running)
++                throw std::runtime_error("benchmark new game failed to start");
++        },
++        [this](MWPS5Benchmark::GameStateSnapshot& snapshot) {
++            snapshot.ready = mStateManager->getState() == MWBase::StateManager::State_Running;
++            snapshot.loading = false;
++            snapshot.paused = mWorld->getTimeManager()->isPaused();
++            if (snapshot.ready)
++            {
++                const MWWorld::Ptr player = mWorld->getPlayerPtr();
++                if (!player.isEmpty())
++                {
++                    const auto& position = player.getRefData().getPosition();
++                    snapshot.cellName = mWorld->getCellName();
++                    snapshot.playerX = position.pos[0];
++                    snapshot.playerY = position.pos[1];
++                    snapshot.playerZ = position.pos[2];
++                    snapshot.playerRotX = position.rot[0];
++                    snapshot.playerRotY = position.rot[1];
++                    snapshot.playerRotZ = position.rot[2];
++                }
++                else snapshot.ready = false;
++            }
++        },
 +        [this] { mStateManager->requestQuit(); },
++        [this] {
++            mScreenCaptureOperation->reserveScreenshot();
++            try
++            {
++                MWBase::Environment::get().getInputManager()->executeAction(MWInput::A_Screenshot);
++            }
++            catch (...)
++            {
++                mScreenCaptureOperation->cancelScreenshotReservation();
++                throw;
++            }
++        },
++        [this] { return mScreenCaptureOperation->hasPendingScreenshot(); },
++        [this](std::string_view action) {
++            if (action == "menu")
++            {
++                const bool mainMenuWasOpen = mWindowManager->containsMode(MWGui::GM_MainMenu);
++                MWBase::Environment::get().getInputManager()->executeAction(MWInput::A_GameMenu);
++                return mWindowManager->containsMode(MWGui::GM_MainMenu) != mainMenuWasOpen;
++            }
++            else if (action == "settings" || action == "settings_scripts")
++                return mWindowManager->showSettingsWindow(action == "settings_scripts");
++            else if (action == "close_settings" && mWindowManager->isSettingsWindowVisible())
++                mWindowManager->toggleSettingsWindow();
++            return true;
++        },
 +    });
 +#endif
 +
      const MWWorld::Store<ESM::GameSetting>* gmst = &mWorld->getStore().get<ESM::GameSetting>();
      mL10nManager->setGmstLoader([gmst, misses = std::set<std::string, Misc::StringUtils::CiComp>()](
                                      std::string_view gmstName) mutable -> const std::string* {
-@@ -1056,10 +1090,49 @@
+@@ -1056,10 +1187,50 @@ void OMW::Engine::go()
      Misc::FrameRateLimiter frameRateLimiter = Misc::makeFrameRateLimiter(mEnvironment.getFrameRateLimit());
      const std::chrono::steady_clock::duration maxSimulationInterval(std::chrono::milliseconds(200));
  #ifdef __PROSPERO__
@@ -156,6 +261,7 @@ diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
 +                    snapshot.playerRotY = position.rot[1];
 +                    snapshot.playerRotZ = position.rot[2];
 +                }
++                else snapshot.ready = false;
 +            }
 +            MWPS5Benchmark::gameThreadPump(snapshot);
 +        }
@@ -168,12 +274,12 @@ diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
 +        benchmarkActivateWasActive = benchmarkActivateActive;
 +#endif
 +#ifdef __PROSPERO__
-+        const bool benchmarkCapture = MWPS5Benchmark::captureEnabled();
++        const bool benchmarkCapture = MWPS5Benchmark::captureInProgress();
 +#endif
          const double dt = std::chrono::duration_cast<std::chrono::duration<double>>(
                                std::min(frameRateLimiter.getLastFrameDuration(), maxSimulationInterval))
                                .count()
-@@ -1071,14 +1144,13 @@
+@@ -1071,14 +1242,13 @@ void OMW::Engine::go()
  
          if (!frame(frameNumber, static_cast<float>(dt)))
          {
@@ -192,7 +298,7 @@ diff --git a/apps/openmw/engine.cpp b/apps/openmw/engine.cpp
          timeManager.updateIsPaused();
          if (!timeManager.isPaused())
          {
-@@ -1101,7 +1173,21 @@
+@@ -1101,7 +1271,21 @@ void OMW::Engine::go()
              }
          }
  
@@ -266,6 +372,108 @@ diff --git a/apps/openmw/main.cpp b/apps/openmw/main.cpp
  
  #ifdef __APPLE__
      setenv("OSG_GL_TEXTURE_STORAGE", "OFF", 0);
+diff --git a/apps/openmw/mwgui/settingswindow.cpp b/apps/openmw/mwgui/settingswindow.cpp
+--- a/apps/openmw/mwgui/settingswindow.cpp
++++ b/apps/openmw/mwgui/settingswindow.cpp
+@@ -10,6 +10,7 @@
+ #include <MyGUI_ScrollBar.h>
+ #include <MyGUI_ScrollView.h>
+ #include <MyGUI_TabControl.h>
++#include <MyGUI_TabItem.h>
+ #include <MyGUI_UString.h>
+ #include <MyGUI_Window.h>
+ 
+@@ -468,6 +469,28 @@
+         resetScrollbars();
+     }
+ 
++    bool SettingsWindow::selectScriptSettingsTab()
++    {
++        for (MyGUI::Widget* widget = mScriptBox; widget && widget != mSettingsTab; widget = widget->getParent())
++        {
++            auto* tab = widget->castType<MyGUI::TabItem>(false);
++            if (!tab)
++                continue;
++            const size_t index = mSettingsTab->findItemIndex(tab);
++            if (index == MyGUI::ITEM_NONE)
++                continue;
++            mSettingsTab->setIndexSelected(index);
++            onTabChanged(mSettingsTab, index);
++            if (mCurrentPage == static_cast<size_t>(-1) && mScriptList->getItemCount() != 0)
++            {
++                mScriptList->setIndexSelected(0);
++                onScriptListSelection(mScriptList, 0);
++            }
++            return true;
++        }
++        return false;
++    }
++
+     void SettingsWindow::onOkButtonClicked(MyGUI::Widget* /*sender*/)
+     {
+         MWBase::Environment::get().getWindowManager()->toggleSettingsWindow();
+diff --git a/apps/openmw/mwgui/settingswindow.hpp b/apps/openmw/mwgui/settingswindow.hpp
+--- a/apps/openmw/mwgui/settingswindow.hpp
++++ b/apps/openmw/mwgui/settingswindow.hpp
+@@ -20,6 +20,7 @@
+         void onFrame(float duration) override;
+ 
+         void updateControlsBox();
++        bool selectScriptSettingsTab();
+ 
+         void updateLightSettings();
+ 
+diff --git a/apps/openmw/mwgui/windowmanagerimp.cpp b/apps/openmw/mwgui/windowmanagerimp.cpp
+--- a/apps/openmw/mwgui/windowmanagerimp.cpp
++++ b/apps/openmw/mwgui/windowmanagerimp.cpp
+@@ -62,6 +62,8 @@
+ #include "../mwbase/soundmanager.hpp"
+ #include "../mwbase/statemanager.hpp"
+ #include "../mwbase/world.hpp"
++
++#include "../mwinput/actions.hpp"
+ 
+ #include "../mwrender/vismask.hpp"
+ 
+@@ -2397,6 +2399,26 @@
+         updateVisible();
+     }
+ 
++    bool WindowManager::showSettingsWindow(bool selectScriptsTab)
++    {
++        if (!mCurrentModals.empty() || MyGUI::InputManager::getInstance().isModalAny())
++            return false;
++
++        if (getMode() != GM_MainMenu)
++        {
++            if (isGuiMode())
++                return false;
++
++            MWBase::Environment::get().getInputManager()->executeAction(MWInput::A_GameMenu);
++            if (getMode() != GM_MainMenu)
++                return false;
++        }
++
++        if (!mSettingsWindow->isVisible())
++            toggleSettingsWindow();
++        return !selectScriptsTab || mSettingsWindow->selectScriptSettingsTab();
++    }
++
+     void WindowManager::cycleSpell(bool next)
+     {
+         if (!isGuiMode())
+diff --git a/apps/openmw/mwgui/windowmanagerimp.hpp b/apps/openmw/mwgui/windowmanagerimp.hpp
+--- a/apps/openmw/mwgui/windowmanagerimp.hpp
++++ b/apps/openmw/mwgui/windowmanagerimp.hpp
+@@ -367,6 +367,8 @@
+         void toggleDebugWindow() override;
+         void togglePostProcessorHud() override;
+         void toggleSettingsWindow() override;
++        bool showSettingsWindow(bool selectScriptsTab);
++
+ 
+         /// Cycle to next or previous spell
+         void cycleSpell(bool next) override;
 diff --git a/apps/openmw/mwinput/bindingsmanager.cpp b/apps/openmw/mwinput/bindingsmanager.cpp
 --- a/apps/openmw/mwinput/bindingsmanager.cpp
 +++ b/apps/openmw/mwinput/bindingsmanager.cpp
@@ -401,4 +609,386 @@ diff --git a/apps/openmw/mwinput/mousemanager.cpp b/apps/openmw/mwinput/mouseman
 +#endif
          input->setJoystickLastUsed(false);
          input->resetIdleTime();
+ 
+diff --git a/apps/openmw/mwlua/luamanagerimp.cpp b/apps/openmw/mwlua/luamanagerimp.cpp
+--- a/apps/openmw/mwlua/luamanagerimp.cpp
++++ b/apps/openmw/mwlua/luamanagerimp.cpp
+@@ -1,6 +1,11 @@
+ #include "luamanagerimp.hpp"
+ 
+ #include <filesystem>
++#ifdef __PROSPERO__
++#include <chrono>
++
++#include "../ps5benchmark.hpp"
++#endif
+ 
+ #include <MyGUI_InputManager.h>
+ #include <osg/Stats>
+@@ -55,6 +60,65 @@
+ 
+             ~BoolScopeGuard() { mValue = false; }
+         };
++
++#ifdef __PROSPERO__
++        class LuaPhaseTimer
++        {
++            using Clock = std::chrono::steady_clock;
++            std::int64_t& mElapsedNs;
++            Clock::time_point mStart;
++
++        public:
++            explicit LuaPhaseTimer(std::int64_t& elapsedNs)
++                : mElapsedNs(elapsedNs)
++                , mStart(Clock::now())
++            {
++            }
++
++            ~LuaPhaseTimer()
++            {
++                mElapsedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    Clock::now() - mStart).count();
++            }
++        };
++
++        template <class Operation>
++        void measureLuaPhase(bool enabled, std::int64_t& elapsedNs, Operation&& operation)
++        {
++            if (!enabled)
++            {
++                operation();
++                return;
++            }
++
++            LuaPhaseTimer timer(elapsedNs);
++            operation();
++        }
++
++        class LuaPhasePublisher
++        {
++            bool mEnabled;
++            MWPS5Benchmark::LuaPhaseSnapshot& mPhases;
++
++        public:
++            LuaPhasePublisher(bool enabled, MWPS5Benchmark::LuaPhaseSnapshot& phases)
++                : mEnabled(enabled)
++                , mPhases(phases)
++            {
++            }
++
++            ~LuaPhasePublisher()
++            {
++                if (mEnabled)
++                    MWPS5Benchmark::frameLuaPhases(mPhases);
++            }
++        };
++#define MWPS5_MEASURE_LUA_PHASE(enabled, phases, phase, ...) \
++    measureLuaPhase((enabled), (phases).phase, [&] { __VA_ARGS__; })
++#else
++#define MWPS5_MEASURE_LUA_PHASE(enabled, phases, phase, ...) __VA_ARGS__
++#endif
++
+ 
+         LocalScripts* asLocal(const LuaUtil::ScriptsContainerWeakPtr& ptr)
+         {
+@@ -311,12 +375,18 @@
+ 
+     void LuaManager::synchronizedUpdateUnsafe()
+     {
++#ifdef __PROSPERO__
++        const bool diagnosticCapture = MWPS5Benchmark::diagnosticCaptureEnabled();
++        MWPS5Benchmark::LuaPhaseSnapshot luaPhases;
++        LuaPhasePublisher phasePublisher(diagnosticCapture, luaPhases);
++#endif
+         if (mNewGameStarted)
+         {
+             mNewGameStarted = false;
+             // Run onNewGame handler in synchronizedUpdate (at the beginning of the frame), so it
+             // can teleport the player to the starting location before the first frame is rendered.
+-            mGlobalScripts.newGameStarted();
++            MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, newGameNs,
++                mGlobalScripts.newGameStarted());
+         }
+         BoolScopeGuard updateGuard(mRunningSynchronizedUpdates);
+ 
+@@ -327,23 +397,29 @@
+         {
+             BoolScopeGuard processingGuard(mProcessingInputEvents);
+ 
+-            for (const auto& event : mMenuInputEvents)
+-                mMenuScripts.processInputEvent(event);
+-            mMenuInputEvents.clear();
+-            if (playerScripts && !windowManager->containsMode(MWGui::GM_MainMenu))
+-            {
+-                for (const auto& event : mInputEvents)
+-                    playerScripts->processInputEvent(event);
+-            }
+-            mInputEvents.clear();
+-            mLuaEvents.callMenuEventHandlers();
++            MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, inputEventsNs, {
++                for (const auto& event : mMenuInputEvents)
++                    mMenuScripts.processInputEvent(event);
++                mMenuInputEvents.clear();
++                if (playerScripts && !windowManager->containsMode(MWGui::GM_MainMenu))
++                {
++                    for (const auto& event : mInputEvents)
++                        playerScripts->processInputEvent(event);
++                }
++                mInputEvents.clear();
++            });
++            MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, menuEventsNs,
++                mLuaEvents.callMenuEventHandlers());
+             float frameDuration = MWBase::Environment::get().getWorld()->getTimeManager()->isPaused()
+                 ? 0.f
+                 : MWBase::Environment::get().getFrameDuration();
+-            mInputActions.update(frameDuration);
+-            mMenuScripts.onFrame(frameDuration);
++            MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, inputActionsNs,
++                mInputActions.update(frameDuration));
++            MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, menuFrameNs,
++                mMenuScripts.onFrame(frameDuration));
+             if (playerScripts)
+-                playerScripts->onFrame(frameDuration);
++                MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, playerFrameNs,
++                    playerScripts->onFrame(frameDuration));
+         }
+ 
+         for (const auto& [message, mode] : mUIMessages)
+@@ -353,7 +429,8 @@
+             windowManager->printToConsole(msg, "#" + color.toHex());
+         mInGameConsoleMessages.clear();
+ 
+-        applyDelayedActions();
++        MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, delayedActionsNs,
++            applyDelayedActions());
+ 
+         if (mReloadAllScriptsRequested)
+         {
+@@ -365,10 +442,13 @@
+         if (mDelayedUiModeChangedArg)
+         {
+             if (playerScripts)
+-                playerScripts->uiModeChanged(*mDelayedUiModeChangedArg, true);
++                MWPS5_MEASURE_LUA_PHASE(diagnosticCapture, luaPhases, uiModeChangedNs,
++                    playerScripts->uiModeChanged(*mDelayedUiModeChangedArg, true));
+             mDelayedUiModeChangedArg = std::nullopt;
+         }
+     }
++
++#undef MWPS5_MEASURE_LUA_PHASE
+ 
+     void LuaManager::applyDelayedActions()
+     {
+diff --git a/apps/openmw/mwworld/worldimp.cpp b/apps/openmw/mwworld/worldimp.cpp
+--- a/apps/openmw/mwworld/worldimp.cpp
++++ b/apps/openmw/mwworld/worldimp.cpp
+@@ -1,6 +1,11 @@
+ #include "worldimp.hpp"
+ 
+ #include <charconv>
++#ifdef __PROSPERO__
++#include <chrono>
++
++#include "../ps5benchmark.hpp"
++#endif
+ #include <vector>
+ 
+ #include <osg/ComputeBoundsVisitor>
+@@ -1563,6 +1568,21 @@
+ 
+     void World::update(float duration, bool paused)
+     {
++#ifdef __PROSPERO__
++        const bool diagnosticCapture = MWPS5Benchmark::diagnosticCaptureEnabled();
++        MWPS5Benchmark::WorldSubstageSnapshot worldStages;
++        const auto measureStage = [diagnosticCapture](int64_t& result, auto&& operation) {
++            if (!diagnosticCapture)
++            {
++                operation();
++                return;
++            }
++            const auto start = std::chrono::steady_clock::now();
++            operation();
++            result = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                std::chrono::steady_clock::now() - start).count();
++        };
++#endif
+         if (mGoToJail && !paused)
+             goToJail();
+ 
+@@ -1575,6 +1595,21 @@
+         if (mPlayerInJail && !mGoToJail && !MWBase::Environment::get().getWindowManager()->containsMode(MWGui::GM_Jail))
+             mPlayerInJail = false;
+ 
++#ifdef __PROSPERO__
++        measureStage(worldStages.weatherNs, [&] { updateWeather(duration, paused); });
++
++        measureStage(worldStages.navigatorNs, [&] { updateNavigator(); });
++
++        measureStage(worldStages.playerNs, [&] { mPlayer->update(); });
++
++        measureStage(worldStages.debugDrawNs, [&] { mPhysics->debugDraw(); });
++
++        measureStage(worldStages.sceneNs, [&] { mWorldScene->update(duration); });
++
++        measureStage(worldStages.renderingNs, [&] { mRendering->update(duration, paused); });
++
++        measureStage(worldStages.soundNs, [&] { updateSoundListener(); });
++#else
+         updateWeather(duration, paused);
+ 
+         updateNavigator();
+@@ -1588,20 +1623,37 @@
+         mRendering->update(duration, paused);
+ 
+         updateSoundListener();
++#endif
+ 
+         mSpellPreloadTimer -= duration;
+         if (mSpellPreloadTimer <= 0.f)
+         {
+             mSpellPreloadTimer = 0.1f;
++#ifdef __PROSPERO__
++            measureStage(worldStages.spellPreloadNs, [&] { preloadSpells(); });
++#else
+             preloadSpells();
++#endif
+         }
+ 
+         if (mWorldScene->hasCellLoaded())
+         {
++#ifdef __PROSPERO__
++            measureStage(worldStages.navigationWaitNs, [&] {
++                mNavigator->wait(DetourNavigator::WaitConditionType::requiredTilesPresent,
++                    MWBase::Environment::get().getWindowManager()->getLoadingScreen());
++                mWorldScene->resetCellLoaded();
++            });
++#else
+             mNavigator->wait(DetourNavigator::WaitConditionType::requiredTilesPresent,
+                 MWBase::Environment::get().getWindowManager()->getLoadingScreen());
+             mWorldScene->resetCellLoaded();
+-        }
++#endif
++        }
++#ifdef __PROSPERO__
++        if (diagnosticCapture)
++            MWPS5Benchmark::frameWorldSubstages(worldStages);
++#endif
+     }
+ 
+     void World::updatePhysics(
+diff --git a/components/sceneutil/screencapture.cpp b/components/sceneutil/screencapture.cpp
+--- a/components/sceneutil/screencapture.cpp
++++ b/components/sceneutil/screencapture.cpp
+@@ -153,13 +153,72 @@
+             item->waitTillDone();
+     }
+ 
++    void AsyncScreenCaptureOperation::reserveScreenshot()
++    {
++        std::lock_guard<std::mutex> lock(mScreenshotMutex);
++        ++mReservedScreenshotCaptures;
++    }
++
++    void AsyncScreenCaptureOperation::cancelScreenshotReservation()
++    {
++        std::lock_guard<std::mutex> lock(mScreenshotMutex);
++        if (mReservedScreenshotCaptures)
++            --mReservedScreenshotCaptures;
++    }
++
++    bool AsyncScreenCaptureOperation::hasPendingScreenshot()
++    {
++        {
++            std::lock_guard<std::mutex> lock(mScreenshotMutex);
++            if (mReservedScreenshotCaptures || mScreenshotCapturesQueueing)
++                return true;
++        }
++        for (const osg::ref_ptr<SceneUtil::WorkItem>& item : *mWorkItems.lockConst())
++        {
++            if (!item->isDone())
++                return true;
++        }
++        return false;
++    }
++
+     void AsyncScreenCaptureOperation::operator()(const osg::Image& image, const unsigned int contextId)
+     {
+-        osg::ref_ptr<SceneUtil::WorkItem> item(new ScreenCaptureWorkItem(mImpl, image, contextId));
+-        mQueue->addWorkItem(item);
+-        const auto isDone = [](const osg::ref_ptr<SceneUtil::WorkItem>& v) { return v->isDone(); };
+-        const auto workItems = mWorkItems.lock();
+-        workItems->erase(std::remove_if(workItems->begin(), workItems->end(), isDone), workItems->end());
+-        workItems->emplace_back(std::move(item));
++        bool reservedScreenshot = false;
++        {
++            std::lock_guard<std::mutex> lock(mScreenshotMutex);
++            ++mScreenshotCapturesQueueing;
++            if (mReservedScreenshotCaptures)
++            {
++                --mReservedScreenshotCaptures;
++                reservedScreenshot = true;
++            }
++        }
++        try
++        {
++            osg::ref_ptr<SceneUtil::WorkItem> item(new ScreenCaptureWorkItem(mImpl, image, contextId));
++            auto workItems = mWorkItems.lock();
++            const auto isDone = [](const osg::ref_ptr<SceneUtil::WorkItem>& v) { return v->isDone(); };
++            workItems->erase(std::remove_if(workItems->begin(), workItems->end(), isDone), workItems->end());
++            workItems->emplace_back(item);
++            try
++            {
++                mQueue->addWorkItem(item);
++            }
++            catch (...)
++            {
++                workItems->pop_back();
++                throw;
++            }
++            std::lock_guard<std::mutex> lock(mScreenshotMutex);
++            --mScreenshotCapturesQueueing;
++        }
++        catch (...)
++        {
++            std::lock_guard<std::mutex> lock(mScreenshotMutex);
++            --mScreenshotCapturesQueueing;
++            if (reservedScreenshot)
++                ++mReservedScreenshotCaptures;
++            throw;
++        }
+     }
+ }
+diff --git a/components/sceneutil/screencapture.hpp b/components/sceneutil/screencapture.hpp
+--- a/components/sceneutil/screencapture.hpp
++++ b/components/sceneutil/screencapture.hpp
+@@ -6,7 +6,9 @@
+ #include <osg/ref_ptr>
+ #include <osgViewer/ViewerEventHandlers>
+ 
++#include <cstddef>
+ #include <filesystem>
++#include <mutex>
+ #include <string>
+ #include <vector>
+ 
+@@ -46,6 +48,9 @@
+         ~AsyncScreenCaptureOperation();
+ 
+         void stop();
++        void reserveScreenshot();
++        void cancelScreenshotReservation();
++        bool hasPendingScreenshot();
+ 
+         void operator()(const osg::Image& image, unsigned int contextId) override;
+ 
+@@ -53,6 +58,9 @@
+         const osg::ref_ptr<SceneUtil::WorkQueue> mQueue;
+         const osg::ref_ptr<osgViewer::ScreenCaptureHandler::CaptureOperation> mImpl;
+         Misc::ScopeGuarded<std::vector<osg::ref_ptr<SceneUtil::WorkItem>>> mWorkItems;
++        std::mutex mScreenshotMutex;
++        std::size_t mReservedScreenshotCaptures = 0;
++        std::size_t mScreenshotCapturesQueueing = 0;
+     };
+ }
  

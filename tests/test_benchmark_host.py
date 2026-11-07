@@ -17,7 +17,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 TOOLS = ROOT / 'tools'
 sys.path.insert(0, str(TOOLS))
-from benchmark_client import BenchmarkClient, BenchmarkError, FTPStorage, ProtocolError
+from benchmark_client import (
+    BenchmarkClient, BenchmarkError, FTPStorage, ProtocolError,
+    discover_active_title_mount,
+)
 
 
 def load_script(name, module_name):
@@ -31,6 +34,713 @@ runner = load_script('run-benchmark.py', 'run_benchmark')
 console_game = load_script('console-game.py', 'console_game')
 pacing = load_script('analyze-frame-pacing.py', 'pacing_for_host_test')
 packager = load_script('pack-openmw.py', 'pack_for_host_test')
+new_game_capture = load_script('capture-new-game.py', 'capture_new_game')
+
+
+class NewGameHostBehaviorTests(unittest.TestCase):
+    def capture_artifacts(self, run_id, *, count=300, duration_ns=5_000_000_000):
+        import csv
+        import io
+
+        stream = io.StringIO(newline='')
+        step_ns = 4_980_000_000 // max(1, count - 1)
+        fields = ('present_count', 'present_errors', 'present_first_ns',
+                  'present_last_ns', 'present_max_gap_ns')
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        for index in range(count):
+            writer.writerow({
+                'present_count': 1, 'present_errors': 0,
+                'present_first_ns': 10_000_000 + index * step_ns,
+                'present_last_ns': 10_000_000 + index * step_ns,
+                'present_max_gap_ns': 0 if index == 0 else step_ns,
+            })
+        frames = stream.getvalue().encode()
+        manifest = {
+            'schema_version': 1, 'run_id': run_id, 'status': 'complete',
+            'capture_source': 'new_game', 'frames_file': 'frames.csv',
+            'frames_sha256': hashlib.sha256(frames).hexdigest(),
+            'duration_ns': duration_ns, 'requested_duration_seconds': 5.0,
+            'present_count': count, 'present_errors': 0,
+            'present_first_ns': 10_000_000,
+            'present_last_ns': 10_000_000 + (count - 1) * step_ns,
+            'present_max_gap_ns': step_ns,
+        }
+        return json.dumps(manifest).encode(), frames
+
+    def test_mount_discovery_ignores_stale_numbered_mounts(self):
+        class Storage:
+            def list_names(self, path):
+                if path == '/mnt/sandbox':
+                    return ['PPSA99630_000', 'PPSA99630_001', 'PPSA99630_002']
+                return ['config', 'benchmark'] if path.endswith('_002/download0') else ['config']
+
+        self.assertEqual(discover_active_title_mount(Storage()),
+                         '/mnt/sandbox/PPSA99630_002/download0')
+
+    def test_duration_and_run_id_validation(self):
+        for run_id in ('..', '../other', 'contains space', ''):
+            with self.subTest(run_id=run_id), self.assertRaises(ValueError):
+                new_game_capture.validate_run_id(run_id)
+        for duration in ('0', 'nan', '3601'):
+            with self.subTest(duration=duration), self.assertRaises(SystemExit):
+                new_game_capture.parse_args([
+                    '--host', 'console', '--run-id', 'capture-1',
+                    '--duration-seconds', duration,
+                ])
+
+    def test_new_game_capture_persists_verified_csv_and_threshold_summary(self):
+        run_id = 'host-newgame-case'
+        manifest_bytes, frames = self.capture_artifacts(run_id)
+        base = f'/mnt/sandbox/PPSA99630_002/download0/benchmark/runs/{run_id}'
+
+        class Storage:
+            def __init__(self, *args, **kwargs):
+                self.files = {f'{base}/manifest.json': manifest_bytes,
+                              f'{base}/frames.csv': frames}
+                self.downloaded = []
+
+            def connect(self):
+                return self
+
+            def close(self):
+                pass
+
+            def list_names(self, path):
+                if path == '/mnt/sandbox':
+                    return ['PPSA99630_000', 'PPSA99630_001', 'PPSA99630_002']
+                if path.endswith('_002/download0'):
+                    return ['config', 'benchmark']
+                if path.endswith('/benchmark'):
+                    return ['runs', 'config']
+                return ['config']
+
+            def download_file(self, remote, local, *, max_bytes):
+                self.downloaded.append(remote)
+                data = self.files[remote]
+                self.assert_limit = len(data) <= max_bytes
+                Path(local).parent.mkdir(parents=True, exist_ok=True)
+                Path(local).write_bytes(data)
+                return data
+
+        clients = []
+        class Client:
+            def __init__(self, *args, **kwargs):
+                self.calls = []
+                clients.append(self)
+            def connect_until(self, **kwargs):
+                pass
+
+            def wait_for(self, predicate, **kwargs):
+                state = {'ready': False, 'game_state': 'menu', 'capture_state': 'idle'}
+                if not predicate(state):
+                    raise AssertionError('menu-ready predicate rejected the normal menu')
+                return state
+
+            def command(self, command, **fields):
+                self.calls.append((command, fields))
+                return {'id': 7, 'accepted': True, 'complete': False}
+
+            def set_timeout(self, timeout):
+                pass
+
+            def status(self):
+                return {'run_id': run_id, 'last_command_id': 8,
+                        'last_command_error': 'screenshot_active', 'capture_state': 'complete',
+                        'completed': True, 'error': 'screenshot_active'}
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token = root / 'token'
+            token.write_text('a' * 64)
+            args = types.SimpleNamespace(
+                token_file=token, host='console', control_port=9137,
+                request_timeout=5.0, operation_timeout=300.0, poll_interval=0.01,
+                run_id=run_id, output=root / 'captures', ftp_port=2121,
+                ftp_user='anonymous', ftp_password='benchmark', ftp_timeout=10.0,
+                duration_seconds=5.0,
+            )
+            storage = Storage()
+            summary = new_game_capture.capture(
+                args, client_factory=Client, storage_factory=lambda *a, **kw: storage)
+            capture_dir = args.output / run_id
+            self.assertEqual(summary['successful_present_count'], 300)
+            self.assertEqual(summary['requested_window_seconds'], 5.0)
+            self.assertEqual(summary['measured_window_seconds'], 5.0)
+            self.assertEqual(summary['first_present_latency_ns'], 10_000_000)
+            self.assertEqual(clients[0].calls, [
+                ('new_game', {'run_id': run_id, 'duration_seconds': 5.0})
+            ])
+            self.assertTrue(summary['target_met'])
+            self.assertTrue((capture_dir / 'frames.csv').is_file())
+            self.assertEqual(json.loads((capture_dir / 'summary.json').read_text()), summary)
+            self.assertTrue(all('/PPSA99630_002/' in path for path in storage.downloaded))
+
+    def test_incomplete_new_game_preserves_run_artifacts_and_redacts_logs(self):
+        run_id = 'paused-newgame'
+        token_value = 'b' * 64
+        manifest_bytes, frames = self.capture_artifacts(
+            run_id, count=1, duration_ns=1_280_000_000)
+        manifest = json.loads(manifest_bytes)
+        manifest.update(status='incomplete', reason='stopped_by_command')
+        manifest['present_max_gap_ns'] = 0
+        manifest_bytes = json.dumps(manifest).encode()
+        base = f'/mnt/sandbox/PPSA99630_002/download0/benchmark/runs/{run_id}'
+
+        class Storage:
+            def connect(self):
+                return self
+
+            def close(self):
+                pass
+
+            def list_names(self, path):
+                if path == '/mnt/sandbox':
+                    return ['PPSA99630_002']
+                if path.endswith('_002/download0'):
+                    return ['config', 'benchmark']
+                if path.endswith('/benchmark'):
+                    return ['runs', 'config']
+                return []
+
+            def download_file(self, remote, local, *, max_bytes):
+                data = {f'{base}/manifest.json': manifest_bytes,
+                        f'{base}/frames.csv': frames}[remote]
+                if len(data) > max_bytes:
+                    raise AssertionError('fixture artifact exceeds the download limit')
+                Path(local).parent.mkdir(parents=True, exist_ok=True)
+                Path(local).write_bytes(data)
+                return data
+
+            def read_bytes(self, remote, *, max_bytes):
+                if remote.endswith('/stdout.log'):
+                    return f'benchmark token {token_value}'.encode()
+                raise OSError('diagnostic unavailable')
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def connect_until(self, **kwargs):
+                pass
+
+            def wait_for(self, predicate, **kwargs):
+                state = {'ready': False, 'game_state': 'menu', 'capture_state': 'idle'}
+                if not predicate(state):
+                    raise AssertionError('normal menu was rejected')
+                return state
+
+            def command(self, command, **fields):
+                return {'id': 7, 'accepted': True, 'complete': False}
+
+            def set_timeout(self, timeout):
+                pass
+
+            def status(self):
+                return {
+                    'run_id': run_id, 'last_command_id': 8,
+                    'last_command_error': None, 'capture_state': 'incomplete',
+                    'completed': True, 'error': 'stopped_by_command',
+                }
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token_file = root / 'token'
+            token_file.write_text(token_value)
+            args = types.SimpleNamespace(
+                token_file=token_file, host='console', control_port=9137,
+                request_timeout=5.0, operation_timeout=300.0, poll_interval=0.01,
+                run_id=run_id, output=root / 'captures', ftp_port=2121,
+                ftp_user='anonymous', ftp_password='benchmark', ftp_timeout=10.0,
+                duration_seconds=5.0,
+            )
+            with self.assertRaisesRegex(BenchmarkError, 'stopped_by_command'):
+                new_game_capture.capture(args, client_factory=Client,
+                                         storage_factory=lambda *a, **kw: Storage())
+            capture_dir = args.output / run_id
+            summary = json.loads((capture_dir / 'summary.json').read_text())
+            self.assertEqual(summary['status'], 'incomplete')
+            self.assertEqual(summary['reason'], 'stopped_by_command')
+            self.assertFalse(summary['target_met'])
+            self.assertNotIn('successful_present_fps', summary)
+            self.assertTrue((capture_dir / 'manifest.json').is_file())
+            self.assertTrue((capture_dir / 'frames.csv').is_file())
+            stdout = (capture_dir / 'diagnostics/stdout.log').read_text()
+            self.assertNotIn(token_value, stdout)
+            self.assertIn('[REDACTED]', stdout)
+            diagnostics = json.loads(
+                (capture_dir / 'diagnostics/collection.json').read_text())
+            self.assertTrue(any('stderr.log' in item for item in diagnostics['missing_or_unavailable']))
+
+    def test_command_error_before_run_preserves_error_and_diagnostics(self):
+        run_id = 'rejected-newgame'
+        token_value = 'c' * 64
+        class Storage:
+            def connect(self):
+                return self
+
+            def close(self):
+                pass
+
+            def list_names(self, path):
+                if path == '/mnt/sandbox':
+                    return ['PPSA99630_001']
+                if path.endswith('_001/download0'):
+                    return ['config', 'benchmark']
+                if path.endswith('/benchmark'):
+                    return ['runs', 'config']
+                return []
+
+            def download_file(self, remote, local, *, max_bytes):
+                raise FileNotFoundError(f'{remote} is unavailable')
+
+            def read_bytes(self, remote, *, max_bytes):
+                if remote.endswith('/stdout.log'):
+                    return f'new-game failure token {token_value}'.encode()
+                raise OSError('diagnostic unavailable')
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def connect_until(self, **kwargs):
+                pass
+
+            def wait_for(self, predicate, **kwargs):
+                state = {'ready': False, 'game_state': 'menu', 'capture_state': 'idle'}
+                if not predicate(state):
+                    raise AssertionError('normal menu was rejected')
+                return state
+
+            def command(self, command, **fields):
+                return {'id': 7, 'accepted': True, 'complete': False}
+
+            def set_timeout(self, timeout):
+                pass
+
+            def status(self):
+                return {
+                    'run_id': None, 'last_command_id': 7,
+                    'last_command_error': 'new_game_unavailable',
+                    'capture_state': 'error', 'completed': False,
+                    'error': 'new_game_unavailable',
+                }
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token_file = root / 'token'
+            token_file.write_text(token_value)
+            args = types.SimpleNamespace(
+                token_file=token_file, host='console', control_port=9137,
+                request_timeout=5.0, operation_timeout=300.0, poll_interval=0.01,
+                run_id=run_id, output=root / 'captures', ftp_port=2121,
+                ftp_user='anonymous', ftp_password='benchmark', ftp_timeout=10.0,
+                duration_seconds=5.0,
+            )
+            with self.assertRaisesRegex(BenchmarkError, 'new_game_unavailable'):
+                new_game_capture.capture(
+                    args, client_factory=Client, storage_factory=lambda *a, **kw: Storage())
+            capture_dir = args.output / run_id
+            summary = json.loads((capture_dir / 'summary.json').read_text())
+            self.assertEqual(summary['reason'], 'new_game_unavailable')
+            self.assertEqual(summary['runtime_capture_state'], 'error')
+            self.assertTrue(summary['artifact_collection_error'])
+            stdout = (capture_dir / 'diagnostics/stdout.log').read_text()
+            self.assertNotIn(token_value, stdout)
+            self.assertIn('[REDACTED]', stdout)
+            collection = json.loads(
+                (capture_dir / 'diagnostics/collection.json').read_text())
+            self.assertEqual(collection['downloaded'][0]['path'], 'stdout.log')
+
+    def test_control_disconnect_retains_unverified_partial_artifacts_and_redacted_logs(self):
+        run_id = 'disconnect-newgame'
+        token_value = 'e' * 64
+        remote_root = '/mnt/sandbox/PPSA99630_001/download0'
+        run_dir = f'{remote_root}/benchmark/runs/{run_id}'
+        partial_files = {
+            f'{remote_root}/stdout.log': f'control token {token_value}'.encode(),
+            f'{remote_root}/stderr.log': b'partial stderr',
+            f'{run_dir}/manifest.json': b'{"status":"incomplete"',
+            f'{run_dir}/frames.csv': b'present_count,present_errors\n1,0\n',
+            f'{run_dir}/cpu-samples.json': b'{"partial":',
+        }
+
+        class Storage:
+            def __init__(self):
+                self.read_limits = {}
+
+            def connect(self):
+                return self
+
+            def close(self):
+                pass
+
+            def list_names(self, path):
+                if path == '/mnt/sandbox':
+                    return ['PPSA99630_001']
+                if path.endswith('_001/download0'):
+                    return ['config', 'benchmark']
+                if path.endswith('/benchmark'):
+                    return ['runs', 'config']
+                return []
+
+            def read_bytes(self, remote, *, max_bytes):
+                self.read_limits[remote] = max_bytes
+                if remote not in partial_files:
+                    raise FileNotFoundError(remote)
+                data = partial_files[remote]
+                if len(data) > max_bytes:
+                    raise AssertionError('fixture exceeded collection bound')
+                return data
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                self.commands = []
+
+            def connect_until(self, **kwargs):
+                pass
+
+            def wait_for(self, predicate, **kwargs):
+                state = {'ready': False, 'game_state': 'menu', 'capture_state': 'idle'}
+                if not predicate(state):
+                    raise AssertionError('normal menu was rejected')
+                return state
+
+            def command(self, command, **fields):
+                self.commands.append((command, fields))
+                return {'id': 7, 'accepted': True, 'complete': False}
+
+            def set_timeout(self, timeout):
+                pass
+
+            def status(self):
+                raise ConnectionError('control connection closed')
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token_file = root / 'token'
+            token_file.write_text(token_value)
+            storage = Storage()
+            args = types.SimpleNamespace(
+                token_file=token_file, host='console', control_port=9137,
+                request_timeout=5.0, operation_timeout=300.0, poll_interval=0.01,
+                run_id=run_id, output=root / 'captures', ftp_port=2121,
+                ftp_user='anonymous', ftp_password='benchmark', ftp_timeout=10.0,
+                duration_seconds=5.0,
+            )
+            with self.assertRaisesRegex(ConnectionError, 'control connection closed'):
+                new_game_capture.capture(
+                    args, client_factory=Client, storage_factory=lambda *a, **kw: storage)
+            capture_dir = args.output / run_id
+            summary = json.loads((capture_dir / 'summary.json').read_text())
+            self.assertIn('control connection closed', summary['error'])
+            self.assertEqual(summary['status'], 'incomplete')
+            self.assertNotIn('target_met', summary)
+            self.assertNotIn('target_verdict', summary)
+            self.assertEqual(
+                (capture_dir / 'manifest.json').read_bytes(),
+                partial_files[f'{run_dir}/manifest.json'])
+            self.assertEqual(
+                (capture_dir / 'frames.csv').read_bytes(),
+                partial_files[f'{run_dir}/frames.csv'])
+            self.assertEqual(
+                (capture_dir / 'cpu-samples.json').read_bytes(),
+                partial_files[f'{run_dir}/cpu-samples.json'])
+            stdout = (capture_dir / 'diagnostics/stdout.log').read_text()
+            self.assertNotIn(token_value, stdout)
+            self.assertIn('[REDACTED]', stdout)
+            metadata = json.loads(
+                (capture_dir / 'diagnostics/partial-collection.json').read_text())
+            self.assertFalse(metadata['verified'])
+            self.assertEqual(metadata['run_id'], run_id)
+            self.assertTrue({
+                'manifest.json', 'frames.csv', 'cpu-samples.json'
+            }.issubset(metadata['artifacts']))
+            self.assertTrue(all(not item['verified'] for item in metadata['artifacts'].values()))
+            self.assertEqual(storage.read_limits[f'{remote_root}/stdout.log'], 16 * 1024 * 1024)
+
+    def test_partial_collection_failure_does_not_mask_control_error(self):
+        run_id = 'disconnect-ftp-failure'
+        token_value = 'f' * 64
+
+        class Storage:
+            def connect(self):
+                return self
+
+            def close(self):
+                pass
+
+            def list_names(self, path):
+                if path == '/mnt/sandbox':
+                    return ['PPSA99630_001']
+                if path.endswith('_001/download0'):
+                    return ['config', 'benchmark']
+                if path.endswith('/benchmark'):
+                    return ['runs', 'config']
+                return []
+
+            def read_bytes(self, remote, *, max_bytes):
+                raise OSError(f'FTP unavailable for {remote} token {token_value}')
+
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def connect_until(self, **kwargs):
+                pass
+
+            def wait_for(self, predicate, **kwargs):
+                state = {'ready': False, 'game_state': 'menu', 'capture_state': 'idle'}
+                if not predicate(state):
+                    raise AssertionError('normal menu was rejected')
+                return state
+
+            def command(self, command, **fields):
+                return {'id': 7, 'accepted': True, 'complete': False}
+
+            def set_timeout(self, timeout):
+                pass
+
+            def status(self):
+                raise ConnectionError('original control disconnect')
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            token_file = root / 'token'
+            token_file.write_text(token_value)
+            args = types.SimpleNamespace(
+                token_file=token_file, host='console', control_port=9137,
+                request_timeout=5.0, operation_timeout=300.0, poll_interval=0.01,
+                run_id=run_id, output=root / 'captures', ftp_port=2121,
+                ftp_user='anonymous', ftp_password='benchmark', ftp_timeout=10.0,
+                duration_seconds=5.0,
+            )
+            with self.assertRaisesRegex(ConnectionError, 'original control disconnect'):
+                new_game_capture.capture(
+                    args, client_factory=Client, storage_factory=lambda *a, **kw: Storage())
+            capture_dir = args.output / run_id
+            summary = json.loads((capture_dir / 'summary.json').read_text())
+            self.assertEqual(summary['error'], 'ConnectionError: original control disconnect')
+            metadata = json.loads(
+                (capture_dir / 'diagnostics/partial-collection.json').read_text())
+            self.assertFalse(metadata['verified'])
+            self.assertTrue(metadata['collection_errors'])
+            self.assertNotIn(token_value, json.dumps(metadata))
+
+    def test_hash_mismatch_rejects_collected_csv(self):
+        run_id = 'tampered-capture'
+        manifest_bytes, frames = self.capture_artifacts(run_id)
+        manifest = json.loads(manifest_bytes)
+        manifest['frames_sha256'] = '0' * 64
+        class Storage:
+            def download_file(self, remote, local, *, max_bytes):
+                data = json.dumps(manifest).encode() if remote.endswith('manifest.json') else frames
+                Path(local).parent.mkdir(parents=True, exist_ok=True)
+                Path(local).write_bytes(data)
+                return data
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(BenchmarkError, 'hash'):
+                new_game_capture.collect(Storage(), '/root', run_id, Path(temporary))
+
+    def test_slow_capture_fails_rate_threshold_without_dropping_boundary_frames(self):
+        manifest_bytes, frames = self.capture_artifacts('slow-case', count=298)
+        metrics = new_game_capture.summarize_presentations(
+            frames, json.loads(manifest_bytes), 5.0)
+        self.assertEqual(metrics['successful_present_count'], 298)
+        self.assertEqual(metrics['successful_present_fps'], 59.6)
+        self.assertFalse(metrics['threshold_results']['successful_present_fps'])
+        self.assertFalse(metrics['target_met'])
+
+    def test_exact_59_8_fps_threshold_is_accepted(self):
+        manifest_bytes, frames = self.capture_artifacts('threshold-case', count=299)
+        metrics = new_game_capture.summarize_presentations(
+            frames, json.loads(manifest_bytes), 5.0)
+        self.assertEqual(metrics['successful_present_fps'], 59.8)
+        self.assertTrue(metrics['threshold_results']['successful_present_fps'])
+        self.assertTrue(metrics['target_met'])
+
+    def test_short_measured_window_is_rejected_even_if_average_fps_is_high(self):
+        manifest_bytes, frames = self.capture_artifacts(
+            'short-window', duration_ns=4_995_000_000)
+        with self.assertRaisesRegex(BenchmarkError, 'ended before the requested window'):
+            new_game_capture.summarize_presentations(
+                frames, json.loads(manifest_bytes), 5.0)
+
+    def test_percentile_is_rejected_when_row_has_multiple_presents(self):
+        manifest_bytes, frames = self.capture_artifacts('multi-present')
+        frames = frames.replace(
+            b'1,0,10000000,10000000,0',
+            b'2,0,10000000,16000000,6000000',
+            1,
+        )
+        with self.assertRaisesRegex(BenchmarkError, 'multiple presents'):
+            new_game_capture.summarize_presentations(
+                frames, json.loads(manifest_bytes), 5.0)
+    def test_default_off_verdict_preserves_existing_target_pass(self):
+        manifest_bytes, frames = self.capture_artifacts('default-off')
+        metrics = new_game_capture.summarize_presentations(
+            frames, json.loads(manifest_bytes), 5.0)
+        self.assertFalse(metrics['diagnostic_only'])
+        self.assertEqual(metrics['target_verdict'], 'pass')
+        self.assertTrue(metrics['target_met'])
+
+    def test_cpu_sampling_makes_fps_results_diagnostic_only(self):
+        manifest_bytes, frames = self.capture_artifacts('sampled-run')
+        manifest = json.loads(manifest_bytes)
+        manifest['cpu_sampling_enabled'] = True
+        metrics = new_game_capture.summarize_presentations(frames, manifest, 5.0)
+        self.assertEqual(metrics['target_verdict'], 'diagnostic_only_cpu_sampling')
+        self.assertTrue(metrics['diagnostic_only'])
+        self.assertFalse(metrics['target_met'])
+
+    def test_cpu_sample_rejects_inconsistent_caller_metadata(self):
+        samples = {
+            'version': 1, 'method': 'SIGPROF/ITIMER_PROF',
+            'requested_interval_us': 1000, 'anchor_symbol': 'openmw_ps5_cpu_sample_anchor',
+            'anchor_address': '0x123456', 'sample_count': 1, 'recorded_count': 1,
+            'dropped_count': 0, 'invalid_context_count': 0, 'pc_records': ['0x123456'],
+            'stack_bounds_available': True, 'caller_records': [[]],
+            'sampling_stack_matches': [],
+        }
+        data = json.dumps(samples).encode()
+        digest = hashlib.sha256(data).hexdigest()
+
+        class Storage:
+            def download_file(self, remote, local, *, max_bytes):
+                Path(local).write_bytes(data)
+                return data
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(BenchmarkError, 'invalid CPU sample artifact'):
+                new_game_capture._collect_cpu_samples(
+                    Storage(), Path('/root/benchmark/runs/test'),
+                    Path(temporary), {
+                        'cpu_sampling_enabled': True, 'cpu_samples_file': 'cpu-samples.json',
+                        'cpu_samples_sha256': digest,
+                    })
+
+
+    def test_cpu_sample_frame_ids_validate_uint32_alignment_and_archival_omission(self):
+        samples = {
+            'version': 1, 'method': 'SIGPROF/ITIMER_PROF',
+            'requested_interval_us': 1000, 'anchor_symbol': 'openmw_ps5_cpu_sample_anchor',
+            'anchor_address': '0x123456', 'sample_count': 2, 'recorded_count': 2,
+            'dropped_count': 0, 'invalid_context_count': 0,
+            'pc_records': ['0x123456', '0x123456'],
+        }
+
+        def collect_sample_artifact(value):
+            data = json.dumps(value).encode()
+            digest = hashlib.sha256(data).hexdigest()
+
+            class Storage:
+                def download_file(self, remote, local, *, max_bytes):
+                    Path(local).write_bytes(data)
+                    return data
+
+            with tempfile.TemporaryDirectory() as temporary:
+                return new_game_capture._collect_cpu_samples(
+                    Storage(), Path('/root/benchmark/runs/test'), Path(temporary), {
+                        'cpu_sampling_enabled': True, 'cpu_samples_file': 'cpu-samples.json',
+                        'cpu_samples_sha256': digest,
+                    })
+
+        samples['frame_ids'] = [0, 0xffffffff]
+        self.assertTrue(collect_sample_artifact(samples)['frame_attribution_available'])
+        archival = dict(samples)
+        archival.pop('frame_ids')
+        self.assertFalse(collect_sample_artifact(archival)['frame_attribution_available'])
+
+        for frame_ids in ([True, 1], [-1, 1], [0, 0x100000000], [0]):
+            invalid = dict(samples, frame_ids=frame_ids)
+            with self.assertRaisesRegex(BenchmarkError, 'frame_ids'):
+                collect_sample_artifact(invalid)
+
+    def test_promised_cpu_artifact_missing_or_malformed_fails_collection(self):
+        declaration = {
+            'cpu_sampling_enabled': True, 'cpu_samples_file': 'cpu-samples.json',
+            'cpu_samples_sha256': hashlib.sha256(b'{}').hexdigest(),
+        }
+        class Missing:
+            def download_file(self, *args, **kwargs):
+                raise FileNotFoundError('missing')
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(BenchmarkError, 'could not be downloaded'):
+                new_game_capture._collect_cpu_samples(
+                    Missing(), Path('/root/runs/test'),
+                    Path(temporary), declaration)
+
+        class Malformed:
+            def download_file(self, remote, local, *, max_bytes):
+                data = b'{}'
+                Path(local).write_bytes(data)
+                return data
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(BenchmarkError, 'invalid CPU sample artifact'):
+                new_game_capture._collect_cpu_samples(
+                    Malformed(), Path('/root/runs/test'),
+                    Path(temporary), declaration)
+
+
+
+
+    def test_incomplete_sample_write_failure_preserves_unverified_partial_file(self):
+        class Partial:
+            def download_file(self, remote, local, *, max_bytes):
+                data = b'{"partial":'
+                Path(local).write_bytes(data)
+                self.limit = max_bytes
+                return data
+        with tempfile.TemporaryDirectory() as temporary:
+            local_dir = Path(temporary)
+            result = new_game_capture._collect_cpu_samples(
+                Partial(), Path('/root/runs/test'), local_dir,
+                {'cpu_sampling_enabled': True, 'status': 'incomplete'})
+            self.assertFalse(result['verified'])
+            self.assertEqual((local_dir / 'cpu-samples.json').read_bytes(), b'{"partial":')
+
+    def test_complete_sampled_run_requires_artifact_declaration(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(BenchmarkError, 'lacks a CPU sample artifact'):
+                new_game_capture._collect_cpu_samples(
+                    None, Path('/root/runs/test'), Path(temporary),
+                    {'cpu_sampling_enabled': True, 'status': 'complete'})
+
+
+class CpuSamplingLegacyConfigTests(unittest.TestCase):
+    def test_scenario_runner_rejects_cpu_sampling_and_preparation_defaults_off(self):
+        args = types.SimpleNamespace(
+            bind='0.0.0.0', control_port=9137, max_frames=36000,
+            remote_config='/download0/config/benchmark.json')
+        token = 'd' * 64
+        config = runner._runtime_config(args, token)
+        self.assertIs(config['capture']['cpu_sampling'], False)
+
+        class Storage:
+            def read_bytes(self, path):
+                return json.dumps(config).encode()
+
+        storage = Storage()
+        self.assertEqual(runner._validate_active_config(storage, args, token),
+                         json.dumps(config).encode())
+        config['capture']['cpu_sampling'] = True
+        with self.assertRaisesRegex(BenchmarkError, 'capture-new-game.py'):
+            runner._validate_active_config(storage, args, token)
 
 
 class BuildProvenanceTests(unittest.TestCase):
@@ -167,6 +877,53 @@ class ClientProtocolTests(unittest.TestCase):
                     lambda status: False, deadline=time.monotonic() + 0.02,
                     poll_interval=0.001, description='delayed status',
                 )
+
+    def test_ui_action_does_not_accept_stale_command_acknowledgement(self):
+        state = {'ui_id': None, 'status_requests': 0}
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                while line := self.rfile.readline():
+                    request = json.loads(line)
+                    if request['command'] == 'ui_action':
+                        state['ui_id'] = request['id']
+                        reply = {'version': 1, 'id': request['id'],
+                                 'accepted': True, 'complete': False}
+                    else:
+                        state['status_requests'] += 1
+                        # Reproduce the old CLI process's persisted command ID,
+                        # then expose the current command's rejection.
+                        stale_ack = state['status_requests'] == 1
+                        last_command_id = 1 if stale_ack else state['ui_id']
+                        reply = {
+                            'version': 1, 'id': request['id'],
+                            'accepted': True, 'complete': True,
+                            'status': {
+                                'ready': True, 'game_state': 'ready', 'run_id': None,
+                                'capture_state': 'idle', 'completed': False,
+                                'manifest': None, 'frames': None, 'error': None,
+                                'loaded_save': None, 'last_command_id': last_command_id,
+                                'last_command_error': None if stale_ack else 'ui_action_failed',
+                            },
+                        }
+                    self.wfile.write(json.dumps(reply).encode() + bytes((10,)))
+                    self.wfile.flush()
+
+        server = socketserver.ThreadingTCPServer(('127.0.0.1', 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        args = types.SimpleNamespace(
+            host='127.0.0.1', control_port=server.server_address[1], timeout=1,
+            request_timeout=0.2, poll_interval=0.001, action='menu',
+        )
+        try:
+            with patch('benchmark_client.secrets.randbits', return_value=0x12345678):
+                with self.assertRaisesRegex(BenchmarkError, 'ui_action_failed'):
+                    console_game._ui(args, self.token)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
 
 
 class ScenarioContractTests(unittest.TestCase):

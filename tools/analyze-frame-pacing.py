@@ -105,6 +105,11 @@ FRAME_FIELDS = (
     'render_ns', 'lua_wait_ns', 'limiter_ns', 'checkpoint_index', 'paused',
     'loading', 'cell_id', 'player_x', 'player_y', 'player_z',
     'player_rot_x', 'player_rot_y', 'player_rot_z')
+
+
+def _has_frame_header(fields):
+    return fields is not None and tuple(fields[:len(FRAME_FIELDS)]) == FRAME_FIELDS
+
 STALL_NS = (16_670_000, 33_330_000, 50_000_000)
 
 
@@ -133,7 +138,7 @@ def analyze_capture(text, manifest=None):
             if manifest['frames_sha256'] != digest:
                 raise ValueError('manifest frame CSV checksum does not match')
     reader = csv.DictReader(io.StringIO(text, newline=''))
-    if tuple(reader.fieldnames or ()) != FRAME_FIELDS:
+    if not _has_frame_header(reader.fieldnames):
         raise ValueError('unexpected frame CSV header')
     previous_id = 0
     row_count = 0
@@ -214,7 +219,8 @@ def analyze_capture(text, manifest=None):
 
 def analyze(text, manifest=None):
     """Keep complete captures and legacy sampled logs in separate report sections."""
-    if text.splitlines() and text.splitlines()[0].split(',') == list(FRAME_FIELDS):
+    lines = text.splitlines()
+    if lines and _has_frame_header(lines[0].split(',')):
         return {'full_frame_capture': analyze_capture(text, manifest)}
     return analyze_legacy(text)
 

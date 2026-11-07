@@ -13,6 +13,15 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include "ps5g19_display.h"
+extern void openmw_ps5_benchmark_present(int success, Uint64 duration_ns) __attribute__((weak));
+#ifdef __PROSPERO__
+static Uint64 swap_duration_ns(Uint64 start, Uint64 end, Uint64 frequency)
+{
+    if (!frequency || end < start) return 0;
+    const long double duration = ((long double)(end - start) * 1000000000.0L) / (long double)frequency;
+    return duration >= (long double)UINT64_MAX ? UINT64_MAX : (Uint64)duration;
+}
+#endif
 
 /* ponytail: one fixed-profile window/context on the video thread; extend only with a
  * separately validated EGL ownership contract. No private presentation API. */
@@ -221,10 +230,17 @@ static int swap_window(_THIS, SDL_Window *window)
 #ifdef __PROSPERO__
     const Uint64 ps5SwapStart = SDL_GetPerformanceCounter();
 #endif
-    if (!eglSwapBuffers(g->display, g->surface)) return egl_error("eglSwapBuffers");
+    const EGLBoolean swapResult = eglSwapBuffers(g->display, g->surface);
 #ifdef __PROSPERO__
     const Uint64 ps5SwapEnd = SDL_GetPerformanceCounter();
+    if (openmw_ps5_benchmark_present)
+        openmw_ps5_benchmark_present(swapResult != EGL_FALSE,
+            swap_duration_ns(ps5SwapStart, ps5SwapEnd, SDL_GetPerformanceFrequency()));
+#else
+    if (openmw_ps5_benchmark_present)
+        openmw_ps5_benchmark_present(swapResult != EGL_FALSE, 0);
 #endif
+    if (!swapResult) return egl_error("eglSwapBuffers");
     sync_refresh_rate(window); /* The display is opened on first presentation. */
 #ifdef __PROSPERO__
     static unsigned ps5SwapFrames;

@@ -9,6 +9,7 @@
   },
   "capture": {
     "enabled": false,
+    "cpu_sampling": false,
     "max_frames": 36000
   },
   "startup_scenario": ""

@@ -20,8 +20,9 @@ class RuntimeSocketTest(unittest.TestCase):
         subprocess.run([
             "c++", "-std=c++17", "-pthread", "-I", str(SOURCE),
             str(SOURCE / "ps5benchmark.cpp"),
+            str(SOURCE / "ps5cpusampler.cpp"),
             str(ROOT / "tests/runtime/ps5benchmark-runtime-fixture.cpp"),
-            "-lyaml-cpp", "-o", str(cls.binary),
+            "-ldl", "-lyaml-cpp", "-o", str(cls.binary),
         ], check=True)
         import sys
         sys.path.insert(0, str(ROOT / "tools"))
@@ -32,6 +33,83 @@ class RuntimeSocketTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.build.cleanup()
+
+    def test_ui_actions_run_on_game_thread_and_ack_rejections(self):
+        with tempfile.TemporaryDirectory(prefix="ps5benchmark-ui-") as directory:
+            root = pathlib.Path(directory)
+            token = secrets.token_hex(32)
+            port = 19471
+            (root / "benchmark.json").write_text(json.dumps({
+                "version": 1, "enabled": True,
+                "control": {"enabled": True, "bind": "127.0.0.1", "port": port, "token": token},
+                "capture": {"enabled": True, "max_frames": 1000},
+            }))
+            process = subprocess.Popen([str(self.binary), str(root), "ui_action_success"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            client = None
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    if process.poll() is not None:
+                        self.fail("runtime exited before listening")
+                    try:
+                        client = self.BenchmarkClient("127.0.0.1", port, token, timeout=2)
+                        client.connect()
+                        break
+                    except OSError:
+                        if client is not None:
+                            client.close()
+                        client = None
+                        if time.monotonic() >= deadline:
+                            self.fail("runtime control socket did not become ready")
+                        time.sleep(0.05)
+                initial = client.status()
+                action = client.command("ui_action", action="menu")
+                status = client.wait_for(
+                    lambda value: value["last_command_id"] == action["id"],
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(status["last_command_error"], "")
+                self.assertEqual((status["ready"], status["loaded_save"], status["capture_state"]),
+                                 (initial["ready"], initial["loaded_save"], "idle"))
+                invalid = client.command("ui_action", action="arbitrary")
+                rejected = client.wait_for(
+                    lambda value: value["last_command_id"] == invalid["id"],
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(rejected["last_command_error"], "invalid_action")
+                self.assertEqual(rejected["capture_state"], "idle")
+                failed = client.command("ui_action", action="settings_scripts")
+                failed_status = client.wait_for(
+                    lambda value: value["last_command_id"] == failed["id"],
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(failed_status["last_command_error"], "ui_action_failed")
+                self.assertEqual(failed_status["loaded_save"], status["loaded_save"])
+                screenshot = client.command("screenshot")
+                screenshot_status = client.wait_for(
+                    lambda value: value["last_command_id"] == screenshot["id"],
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(screenshot_status["last_command_error"], "")
+                with self.assertRaises(self.BenchmarkError):
+                    client.command("ui_action", action="settings")
+                (root / "screenshot-encoding-done").touch()
+                time.sleep(0.05)
+                capture = client.command("new_game", run_id="ui-guard", duration_seconds=3600)
+                active = client.wait_for(
+                    lambda value: value["last_command_id"] == capture["id"]
+                    and value["capture_state"] in ("waiting_world", "warming", "capturing"),
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertIn(active["capture_state"], ("waiting_world", "warming", "capturing"))
+                with self.assertRaises(self.BenchmarkError):
+                    client.command("ui_action", action="close_settings")
+
+                client.command("quit")
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, (stdout, stderr))
+            finally:
+                if client is not None:
+                    client.close()
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=5)
 
     def test_authenticated_capture_and_lifecycle_regressions(self):
         cases = [
@@ -169,6 +247,288 @@ class RuntimeSocketTest(unittest.TestCase):
                     if outside_save.exists():
                         outside_save.unlink()
 
+
+    def test_new_game_completion_and_presentation_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="ps5benchmark-newgame-") as directory:
+            root = pathlib.Path(directory)
+            (root / "saves").mkdir()
+            (root / "scenarios").mkdir()
+            token = secrets.token_hex(32)
+            port = 19371
+            (root / "benchmark.json").write_text(json.dumps({
+                "version": 1, "enabled": True,
+                "control": {"enabled": True, "bind": "127.0.0.1", "port": port, "token": token},
+                "capture": {"enabled": True, "max_frames": 1000},
+            }))
+            process = subprocess.Popen([str(self.binary), str(root), "new_game_present"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            client = None
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    if process.poll() is not None:
+                        self.fail("runtime exited before listening")
+                    try:
+                        client = self.BenchmarkClient("127.0.0.1", port, token, timeout=2)
+                        client.connect()
+                        break
+                    except OSError:
+                        if client is not None:
+                            client.close()
+                        client = None
+                        if time.monotonic() >= deadline:
+                            self.fail("runtime control socket did not become ready")
+                        time.sleep(0.05)
+                with self.assertRaises(self.BenchmarkError):
+                    client.command("new_game", run_id="invalid-duration", duration_seconds=0)
+                reply = client.command("new_game", run_id="new-game-presents", duration_seconds=0.06)
+                status = client.wait_for(
+                    lambda value: value["last_command_id"] == reply["id"]
+                    and value["capture_state"] in ("complete", "incomplete", "error"),
+                    deadline=time.monotonic() + 10, poll_interval=0.02,
+                )
+                self.assertEqual(status["capture_state"], "complete", status)
+                run = root / "runs" / "new-game-presents"
+                manifest = json.loads((run / "manifest.json").read_text())
+                self.assertEqual(manifest["capture_source"], "new_game")
+                self.assertEqual(manifest["run_id"], "new-game-presents")
+                self.assertEqual(manifest["requested_duration_seconds"], 0.06)
+                self.assertGreaterEqual(manifest["duration_ns"], 60_000_000)
+                self.assertGreater(manifest["present_count"], 0)
+                self.assertGreater(manifest["present_errors"], 0)
+                with (run / "frames.csv").open(newline="") as capture:
+                    rows = list(csv.DictReader(capture))
+                self.assertTrue(rows)
+                self.assertEqual(int(rows[0]["scenario_time_ns"]), 0)
+                self.assertEqual(manifest["present_evidence"], "egl_swap_completion")
+                self.assertIn("present_count", rows[0])
+                self.assertIn("swap_ns", rows[0])
+                self.assertTrue(any(int(row["present_count"]) for row in rows))
+                self.assertTrue(any(int(row["present_errors"]) for row in rows))
+                swap_total = sum(int(row["swap_ns"]) for row in rows)
+                self.assertEqual(
+                    swap_total,
+                    manifest["present_count"] * 123 + manifest["present_errors"] * 456,
+                )
+                self.assertEqual(manifest["frame_count"], len(rows))
+                duplicate = client.command("new_game", run_id="new-game-presents", duration_seconds=5)
+                duplicate_status = client.wait_for(
+                    lambda value: value["last_command_id"] == duplicate["id"]
+                    and value["capture_state"] == "error",
+                    deadline=time.monotonic() + 5, poll_interval=0.02,
+                )
+                self.assertEqual(duplicate_status["last_command_error"], "run_id_exists")
+                self.assertEqual(json.loads((run / "manifest.json").read_text()), manifest)
+                client.command("quit")
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, (stdout, stderr))
+            finally:
+                if client is not None:
+                    client.close()
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=5)
+
+
+    def test_socket_interruptions_preserve_new_game_capture_protocol(self):
+        with tempfile.TemporaryDirectory(prefix="ps5benchmark-eintr-") as directory:
+            root = pathlib.Path(directory)
+            (root / "saves").mkdir()
+            (root / "scenarios").mkdir()
+            token = secrets.token_hex(32)
+            port = 19373
+            (root / "benchmark.json").write_text(json.dumps({
+                "version": 1, "enabled": True,
+                "control": {"enabled": True, "bind": "127.0.0.1", "port": port, "token": token},
+                "capture": {"enabled": True, "max_frames": 1000},
+            }))
+            process = subprocess.Popen([str(self.binary), str(root), "socket_interruptions"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            client = None
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    if process.poll() is not None:
+                        self.fail("runtime exited before listening")
+                    try:
+                        client = self.BenchmarkClient("127.0.0.1", port, token, timeout=2)
+                        client.connect()
+                        break
+                    except OSError:
+                        if client is not None:
+                            client.close()
+                        client = None
+                        if time.monotonic() >= deadline:
+                            self.fail("runtime control socket did not become ready")
+                        time.sleep(0.05)
+
+                reply = client.command("new_game", run_id="socket-interruptions", duration_seconds=0.06)
+                status = client.wait_for(
+                    lambda value: value["last_command_id"] == reply["id"]
+                    and value["capture_state"] in ("complete", "incomplete", "error"),
+                    deadline=time.monotonic() + 10, poll_interval=0.02,
+                )
+                self.assertEqual(status["capture_state"], "complete", status)
+                run = root / "runs" / "socket-interruptions"
+                manifest = json.loads((run / "manifest.json").read_text())
+                self.assertEqual(manifest["capture_source"], "new_game")
+                self.assertEqual(manifest["run_id"], "socket-interruptions")
+                with (run / "frames.csv").open(newline="") as capture:
+                    rows = list(csv.DictReader(capture))
+                self.assertEqual(manifest["frame_count"], len(rows))
+                self.assertTrue(rows)
+
+                client.command("quit")
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, (stdout, stderr))
+            finally:
+                if client is not None:
+                    client.close()
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=5)
+
+    def test_new_game_callback_failure_is_published(self):
+        with tempfile.TemporaryDirectory(prefix="ps5benchmark-newgame-failure-") as directory:
+            root = pathlib.Path(directory)
+            (root / "saves").mkdir()
+            (root / "scenarios").mkdir()
+            token = secrets.token_hex(32)
+            port = 19372
+            (root / "benchmark.json").write_text(json.dumps({
+                "version": 1, "enabled": True,
+                "control": {"enabled": True, "bind": "127.0.0.1", "port": port, "token": token},
+                "capture": {"enabled": True, "max_frames": 1000},
+            }))
+            process = subprocess.Popen([str(self.binary), str(root), "new_game_failure"],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            client = None
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    if process.poll() is not None:
+                        self.fail("runtime exited before listening")
+                    try:
+                        client = self.BenchmarkClient("127.0.0.1", port, token, timeout=2)
+                        client.connect()
+                        break
+                    except OSError:
+                        if client is not None:
+                            client.close()
+                        client = None
+                        if time.monotonic() >= deadline:
+                            self.fail("runtime control socket did not become ready")
+                        time.sleep(0.05)
+                reply = client.command("new_game", run_id="new-game-fails", duration_seconds=5)
+                status = client.wait_for(
+                    lambda value: value["last_command_id"] == reply["id"]
+                    and value["capture_state"] == "error",
+                    deadline=time.monotonic() + 5, poll_interval=0.02,
+                )
+                self.assertEqual(status["last_command_error"], "new_game_callback_failed")
+                client.command("quit")
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, (stdout, stderr))
+            finally:
+                if client is not None:
+                    client.close()
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=5)
+    def test_new_game_and_scenario_reject_pending_screenshot_encoding(self):
+        with tempfile.TemporaryDirectory(prefix="ps5benchmark-screenshot-order-") as directory:
+            root = pathlib.Path(directory)
+            (root / "saves").mkdir()
+            (root / "scenarios").mkdir()
+            (root / "saves/fixture.omwsave").write_bytes(b"fixture save")
+            (root / "scenarios/idle.json").write_text(json.dumps({
+                "version": 1, "save": "fixture.omwsave", "warmup_seconds": 0,
+                "duration_seconds": 0.06, "events": [{"time": 0, "input": {"forward": 0}}],
+                "checkpoints": [],
+            }))
+            token = secrets.token_hex(32)
+            port = 19372
+            (root / "benchmark.json").write_text(json.dumps({
+                "version": 1, "enabled": True,
+                "control": {"enabled": True, "bind": "127.0.0.1", "port": port, "token": token},
+                "capture": {"enabled": True, "max_frames": 1000},
+            }))
+            process = subprocess.Popen(
+                [str(self.binary), str(root), "screenshot_capture_order"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            client = None
+            try:
+                deadline = time.monotonic() + 10
+                while True:
+                    if process.poll() is not None:
+                        self.fail("runtime exited before listening")
+                    try:
+                        client = self.BenchmarkClient("127.0.0.1", port, token, timeout=2)
+                        client.connect()
+                        break
+                    except OSError:
+                        if client is not None:
+                            client.close()
+                        client = None
+                        if time.monotonic() >= deadline:
+                            self.fail("runtime control socket did not become ready")
+                        time.sleep(0.05)
+
+                client.command("load_save", save="fixture.omwsave")
+                client.wait_for(lambda value: value["ready"], deadline=time.monotonic() + 5,
+                                poll_interval=0.02)
+                screenshot = client.command("screenshot")
+                client.wait_for(lambda value: value["last_command_id"] == screenshot["id"],
+                                deadline=time.monotonic() + 5, poll_interval=0.02)
+                scenario = client.command("run_scenario", scenario="idle.json", run_id="scenario-pending")
+                rejected = client.wait_for(
+                    lambda value: value["last_command_id"] == scenario["id"]
+                    and value["last_command_error"] == "screenshot_active",
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(rejected["capture_state"], "idle")
+                self.assertFalse(rejected["completed"])
+
+                (root / "screenshot-encoding-done").touch()
+                scenario = client.command("run_scenario", scenario="idle.json", run_id="scenario-after")
+                status = client.wait_for(
+                    lambda value: value["last_command_id"] == scenario["id"]
+                    and value["run_id"] == "scenario-after"
+                    and value["capture_state"] in ("complete", "incomplete", "error"),
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(status["capture_state"], "complete", status)
+                self.assertEqual(status["run_id"], "scenario-after")
+
+                (root / "screenshot-encoding-done").unlink()
+                screenshot = client.command("screenshot")
+                client.wait_for(lambda value: value["last_command_id"] == screenshot["id"],
+                                deadline=time.monotonic() + 5, poll_interval=0.02)
+                new_game = client.command("new_game", run_id="new-game-pending", duration_seconds=0.06)
+                rejected = client.wait_for(
+                    lambda value: value["last_command_id"] == new_game["id"]
+                    and value["last_command_error"] == "screenshot_active",
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(rejected["capture_state"], "complete")
+                self.assertFalse((root / "runs/new-game-pending").exists())
+
+                (root / "screenshot-encoding-done").touch()
+                new_game = client.command("new_game", run_id="new-game-after", duration_seconds=0.06)
+                status = client.wait_for(
+                    lambda value: value["last_command_id"] == new_game["id"]
+                    and value["run_id"] == "new-game-after"
+                    and value["capture_state"] in ("complete", "incomplete", "error"),
+                    deadline=time.monotonic() + 5, poll_interval=0.02)
+                self.assertEqual(status["capture_state"], "complete", status)
+                self.assertEqual(status["run_id"], "new-game-after")
+                self.assertGreater(json.loads((root / "runs/new-game-after/manifest.json").read_text())["frame_count"], 0)
+                client.command("quit")
+                stdout, stderr = process.communicate(timeout=10)
+                self.assertEqual(process.returncode, 0, (stdout, stderr))
+            finally:
+                if client is not None:
+                    client.close()
+                if process.poll() is None:
+                    process.terminate()
+                    process.communicate(timeout=5)
 
 if __name__ == "__main__":
     unittest.main()
